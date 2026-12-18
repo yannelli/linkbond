@@ -1,10 +1,12 @@
 ![LinkBond, multi-WAN for GL.iNet and Linux](docs/assets/linkbond.svg)
 
-# LinkBond
+# LinkBond: DIY internet bonding for GL.iNet and Linux
 
-LinkBond lets a GL.iNet travel router or a Linux computer use several internet connections through one Linux server. For example, connect a router to hotel Wi-Fi and a phone hotspot. If the Wi-Fi drops, the hotspot can keep the same public IPv4 address through the server.
+LinkBond combines two or more internet connections through a Linux server you control. It’s a self-hosted alternative to Speedify and OpenMPTCProuter. Pair a GL.iNet Slate 7 or a Linux computer with your server using one code. The Slate 7 keeps its stock firmware.
 
-[Download LinkBond](https://github.com/yannelli/linkbond/releases/latest) · [Setup](#how-do-i-set-it-up) · [Modes](#which-mode-should-i-use) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
+For example, use hotel Wi-Fi and a phone’s cellular connection together. A single download can use both links. If the Wi-Fi drops, the download can continue over cellular with the same public IPv4 address.
+
+[Download LinkBond](https://github.com/yannelli/linkbond/releases/latest) · [Guided setup](#how-do-i-set-it-up) · [Compare alternatives](docs/speedify-openmptcprouter-alternatives.md) · [Modes](#which-mode-should-i-use) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
 
 <p align="center"><img src="docs/assets/dashboard.png" width="960" alt="LinkBond dashboard showing live traffic, two online connections and Balanced mode with example data"></p>
 
@@ -21,11 +23,21 @@ LinkBond lets a GL.iNet travel router or a Linux computer use several internet c
 | Linux client | The same Linux platforms with systemd, TUN and `iproute2`. Each connection needs a distinct IPv4 address and a default route. |
 | Linux processors | x86-64 (Intel/AMD), ARM64 and ARMv7. The installer picks the binary automatically. |
 
-We tested guided setup on Debian 13 ARM64 and ran the Linux tests on x86-64 and ARMv7 under emulation. The 1.4 router package still needs a physical Slate 7 test. The dashboard previews use example data. [Test coverage and hardware checks](CONTRIBUTING.md) · [Earlier transport benchmarks](PERFORMANCE.md)
+We [tested LinkBond 1.4.0 on a Slate 7](CONTRIBUTING.md#slate-7-upgrade-and-wi-fi-test) with one active WAN and an x86-64 VPS. Two 20.6 MB Wi-Fi downloads matched the direct copy byte for byte. We tested [failover with two virtual links](CONTRIBUTING.md#verification-scope-for-14). The dashboard previews use example data.
 
 ## How do I set it up?
 
-Download **`linkbond-1.4.0.tar.gz`** from [Releases](https://github.com/yannelli/linkbond/releases/latest). Extract it and open a terminal in the extracted folder. The file `START-HERE.txt` walks you through the menu. All the packages are inside. No compiler or GitHub sign-in on the server is needed.
+On a Mac or Linux computer, [download `linkbond-1.4.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.4.0/linkbond-1.4.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
+
+```sh
+sh setup.sh
+```
+
+1. Allow incoming TCP port **65461** on your server. Choose **4** to install on a remote server, or **1** if you’re on the server. Keep the window open when the code appears.
+2. In a second terminal, run `sh setup.sh` again. Choose **3** to install on your Slate 7, or **2** if you’re on the Linux client.
+3. Paste the code into **Applications → LinkBond** on the router or into the Linux client prompt. Start with **Balanced**.
+
+The commands below open the same options directly. If you used the menu, skip to [Check the connection](#3-check-the-connection).
 
 ### 1. Prepare the server
 
@@ -78,6 +90,24 @@ LinkBond routes public IPv4 traffic. Local networks, IPv6 and guest Wi-Fi keep t
 On the router, choose a mode and click **Apply**. To add another server, turn off LinkBond, choose **Add server** and use the new server’s code. Select the server and click **Apply** to switch. A server change reconnects the tunnel. A mode change keeps the current session.
 
 On Linux, run `sudo linkbond setup` again to see status, switch modes or disconnect. [How routing, quality scores and fallback work](docs/operations.md)
+
+## Common questions about internet bonding
+
+### Can I combine home broadband and 5G for one download?
+
+Yes. Connect both services as active internet connections on the router or Linux computer. In Bonded mode, LinkBond can split packets from one download across both. The slower link’s delay and the server’s bandwidth affect the result. [See tests with equal and mismatched links](PERFORMANCE.md#two-simulated-wans).
+
+### Will my call stay connected if one internet connection drops?
+
+If another link to the same server stays online, LinkBond keeps the same public IPv4 address. A call can continue, though you may hear a brief gap. Redundant mode sends copies on both links to reduce interruptions. If all links fail or you switch servers, you may need to reconnect.
+
+### Do I need a subscription or a VPS?
+
+LinkBond has no subscription fee. You need a reachable Linux server. You can use a machine at home or rent a VPS. Your hosting and data charges still apply, including cellular data used for extra copies.
+
+### How is this different from multi-WAN load balancing?
+
+Typical load balancing can send a video call over Wi-Fi and a file download over cellular. Bonding can use both links for that one download. [Compare LinkBond, Speedify, OpenMPTCProuter, Linux MPTCP and the Slate 7’s built-in options](docs/speedify-openmptcprouter-alternatives.md).
 
 ## Troubleshooting
 

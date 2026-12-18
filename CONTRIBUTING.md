@@ -29,4 +29,14 @@ Debian 13 ARM64 VMs exercised the server and Linux client, systemd startup, the 
 
 A Linux network namespace with two virtual links exercised both MPTCP connections, a verified download, link removal and recovery. With simulated `opkg`, UCI and init commands, the router installer and packaged binary rejected an unsupported architecture, refused an upgrade while enabled and paired a second server without replacing the original profile.
 
-Browser checks used Vue 2.7.16, simulated dashboard components and sample RPC data at 320, 390, 820 and 1366 px. The Lua tests use mock services. We still need to test the new package on a physical Slate 7 and the Linux binaries on native x86-64 and ARMv7 hardware. See [the 1.3 report](PERFORMANCE.md) for the earlier Slate 7 tests.
+Browser checks used Vue 2.7.16, simulated dashboard components and sample RPC data at 320, 390, 820 and 1366 px. The Lua tests use mock services. Fresh pairing on physical Slate 7 hardware, the native x86-64 Linux client and native ARMv7 remain untested.
+
+### Slate 7 upgrade and Wi-Fi test
+
+On December 18, 2026, we upgraded an x86-64 Linux VPS and a GL.iNet Slate 7 (GL-BE3600, firmware 4.10.3) from LinkBond 1.3 to 1.4.0. The running executables matched the published checksums. The router reconnected over MPTCP in Balanced mode. Both saved server profiles, pairing files, LAN scope and native router configuration matched their backups.
+
+We inspected the live dashboard at 390, 820 and 1366 px. We checked the saved server list, device options, traffic graph and connection details. **Test connection** passed. The router and a Wi-Fi client both reported the VPS exit address.
+
+The client downloaded the [Python 3.12.0 source archive](https://www.python.org/ftp/python/3.12.0/Python-3.12.0.tar.xz) twice through LinkBond. The VPS tunnel interface counted 17 transmit drops after the first download and 100 after the second. The tunnel stayed connected, and both 20,575,020-byte files matched the direct Ethernet copy.
+
+Only the second WAN had a physical link. This test verifies the upgrade and traffic through the VPS. The [two-link outage measurements](PERFORMANCE.md#outage-and-recovery) used simulated WANs and LinkBond 1.3.
