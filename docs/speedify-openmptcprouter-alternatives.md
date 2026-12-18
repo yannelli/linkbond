@@ -24,9 +24,13 @@ Laptop → GL.iNet Slate 7 ┤               ├→ Linux server → Website
                          └─ Phone on 5G ─┘
 ```
 
-The laptop stays connected to the router. In Bonded mode, LinkBond divides traffic between the paths and puts packets back in order at the other end. In Redundant mode, it tries to send a copy on each link and discards duplicates. The website sees the server’s public IPv4 address while either path works. The website needs no special software.
+The laptop stays connected to the router. In Bonded mode, LinkBond divides traffic between the paths and puts packets back in order at the other end. In Redundant mode, it tries to send a copy on each active link and discards duplicates. The website sees the server’s public IPv4 address while either path works. The website needs no special software.
 
 A second Wi-Fi connection to the same modem won’t protect you from an outage at that provider. For backup, use independent connections, such as fiber and a cellular plan. Check that your phone is using mobile data rather than the same Wi-Fi network.
+
+## Can I keep cellular data in reserve like in Speedify?
+
+Yes. With LinkBond 1.5, set broadband to **Primary** and cellular to **Backup** for outages, or **Secondary** for extra capacity when broadband is busy. Both settings keep a connection ready with small health checks. Set both links to Primary to use them together. See [LinkBond priorities](../README.md#how-do-i-set-link-priorities) and [Speedify’s connection settings](https://support.speedify.com/article/236-connection-settings).
 
 ## Is OpenMPTCProuter the same as MPTCP?
 

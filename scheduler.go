@@ -6,6 +6,16 @@ import (
 	"time"
 )
 
+type linkTier byte
+
+const (
+	primary linkTier = iota
+	secondary
+	backup
+)
+
+var errPriorityServer = errors.New("Upgrade the LinkBond server to 1.5 or later for Secondary and Backup.")
+
 // Estimate the tunnel's delivery rate in each direction from acknowledgments.
 // Ignore quiet intervals between transfers rather than treating them as congestion.
 type deliveryRate struct {
@@ -84,6 +94,39 @@ func (b *bond) wakeSender() {
 	}
 }
 
+func (l *lane) available(now time.Time) bool {
+	return now.Sub(l.feedbackAt) <= 2*time.Second && !l.stuck(now)
+}
+
+// A full queue or growing delay can admit Secondary, never Backup. Count
+// bytes in excess of a normal round trip, not a slow link's propagation time.
+func (l *lane) congested() bool {
+	rtt := time.Duration(l.stats.rtt.Load())
+	if queued := len(l.queue); queued > 0 && queued*2 >= cap(l.queue) {
+		return true
+	}
+	if l.baseRTT > 0 && rtt > l.baseRTT+max(30*time.Millisecond, l.baseRTT/2) {
+		return true
+	}
+	budget := max(l.rate.perMS, 1024) * (uint64(l.delay()/time.Millisecond) + 8)
+	return l.assigned-l.acked >= max(2*receiptBytes, budget)
+}
+
+// Both endpoints apply this policy independently to their outgoing traffic.
+func (b *bond) trafficTier(now time.Time) linkTier {
+	through := backup
+	for _, l := range b.lanes {
+		if l.stats.tier == backup || !l.available(now) {
+			continue
+		}
+		if l.stats.tier == primary && !l.congested() {
+			return primary
+		}
+		through = secondary
+	}
+	return through
+}
+
 // Estimate when a packet can arrive. Bytes already in flight for one base
 // RTT are normal; only the excess adds queueing delay. Bound that queue even
 // if the kernel socket would accept several seconds of additional traffic.
@@ -93,15 +136,16 @@ func (b *bond) choosePath(now time.Time) *lane {
 	var slowest time.Duration
 	var ready bool
 	fastest := 6 * time.Second
+	through := b.trafficTier(now)
 	for _, l := range b.lanes {
-		if !now.Before(l.resumeAt) && now.Sub(l.feedbackAt) <= 2*time.Second && !l.stuck(now) {
+		if l.stats.tier <= through && !now.Before(l.resumeAt) && l.available(now) {
 			ready = true
 			rtt := l.delay()
 			fastest, slowest = min(fastest, rtt), max(slowest, rtt)
 		}
 	}
 	for _, l := range b.lanes {
-		if len(l.queue) == cap(l.queue) || now.Sub(l.feedbackAt) > 2*time.Second || l.stuck(now) {
+		if l.stats.tier > through || len(l.queue) == cap(l.queue) || !l.available(now) {
 			continue
 		}
 		rtt := l.delay()

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -16,6 +17,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -74,7 +77,7 @@ func (w wizard) ask(question, fallback string) (string, error) {
 }
 
 func (w wizard) choice(question, fallback string, options ...string) (string, error) {
-	if w.color {
+	if w.color && len(options) <= 9 {
 		if pick, err := w.menu(question, fallback, options); err != nil || pick != "" {
 			return pick, err
 		}
@@ -111,8 +114,89 @@ func (w wizard) mode() (string, error) {
 	option, err := w.choice("Connection mode", "1",
 		"Balanced    Use speed or extra copies as conditions change.",
 		"Bonded      Share traffic across connections for speed.",
-		"Redundant   Send copies on every connection. Uses more data.")
+		"Redundant   Send copies on every eligible link. Uses more data.")
 	return map[string]string{"1": "balanced", "2": "bonded", "3": "redundant"}[option], err
+}
+
+func priorityLabel(priority, effective string) string {
+	if priority == "auto" {
+		return "automatic (" + effective + ")"
+	}
+	if priority == "" {
+		return "primary"
+	}
+	return priority
+}
+
+func (w wizard) setPriority(file string, links []uplink) error {
+	priorities, err := readPriorities(file)
+	if err != nil {
+		return err
+	}
+	available := make(map[string]bool)
+	for name := range priorities {
+		available[name] = false
+	}
+	for _, link := range links {
+		available[link.Name] = true
+	}
+	if len(available) == 0 {
+		return errors.New("Connect at least one IPv4 network first, then run setup again.")
+	}
+	names := slices.Sorted(maps.Keys(available))
+	var options []string
+	for _, name := range names {
+		priority := priorityFor(priorities, name)
+		label := priorityLabel(priority, effectivePriority(name, priority))
+		if !available[name] {
+			label += "  ·  not detected"
+		}
+		options = append(options, fmt.Sprintf("%-15s  %s", name, label))
+	}
+	w.title("Manage", "Link priorities")
+	w.line("Primary is the default. Standby links send small heartbeats.")
+	w.line("If the tunnel is down, normal routing can use any link.")
+	pick, err := w.choice("Choose a link", "1", options...)
+	if err != nil {
+		return err
+	}
+	i, _ := strconv.Atoi(pick)
+	name := names[i-1]
+	current := priorityFor(priorities, name)
+	values := []string{"primary", "auto", "secondary", "backup", "never"}
+	initial := strconv.Itoa(slices.Index(values, current) + 1)
+	w.line("Secondary and Backup need LinkBond 1.5 or later on the server.")
+	pick, err = w.choice("Priority: "+name, initial,
+		"Primary     Use whenever available.",
+		"Automatic   Use "+effectivePriority(name, "auto")+" for this link.",
+		"Secondary   Help when primary links are busy or unavailable.",
+		"Backup      Use only if all primary and secondary links fail.",
+		"Never       Exclude from LinkBond, including heartbeats.")
+	if err != nil {
+		return err
+	}
+	i, _ = strconv.Atoi(pick)
+	priority := values[i-1]
+	if priority == current {
+		return nil
+	}
+	if priority == "primary" {
+		delete(priorities, name)
+	} else {
+		priorities[name] = priority
+	}
+	if err = validatePriorities(priorities); err != nil {
+		return err
+	}
+	data, err := json.Marshal(priorities)
+	if err != nil {
+		return err
+	}
+	if err = writeAtomic(file, data, 0600); err != nil {
+		return err
+	}
+	w.line("Saved %s for %s.", priorityLabel(priority, effectivePriority(name, priority)), name)
+	return nil
 }
 
 func publicIP(ctx context.Context, tunnelOnly bool) string {
@@ -362,6 +446,25 @@ func currentStatus(path string) (report, error) {
 	return s, err
 }
 
+func (p pathReport) status() string {
+	text := priorityLabel(p.Priority, p.EffectivePriority)
+	switch {
+	case p.Priority == "never":
+		text += " · excluded"
+	case !p.Online:
+		text += " · offline"
+	default:
+		if p.Standby {
+			text += " · standby"
+		}
+		text += fmt.Sprintf(" · %.1f ms · quality %.2f/4.5", p.RTT, p.MOS)
+	}
+	if p.Error != "" {
+		text += " · " + p.Error
+	}
+	return text
+}
+
 func showStatus() error {
 	path := hostStatus
 	if exists("/etc/config/linkbond") {
@@ -381,11 +484,7 @@ func showStatus() error {
 	}
 	fmt.Printf("  %s  ·  %s  ·  %s\n", s.Server, s.State, s.Message)
 	for _, p := range s.Paths {
-		if p.Online {
-			fmt.Printf("  %-12s  %5.1f ms  ·  quality %.2f/4.5\n", p.Name, p.RTT, p.MOS)
-		} else {
-			fmt.Printf("  %-12s  offline  %s\n", p.Name, p.Error)
-		}
+		fmt.Printf("  %-12s  %s\n", p.Name, p.status())
 	}
 	return nil
 }
@@ -398,7 +497,7 @@ func (w wizard) manage(role string) error {
 	}
 	options := []string{"Show status", action, "Update from this copy and restart"}
 	if role == "client" {
-		options = append(options, "Choose a connection mode")
+		options = append(options, "Choose a connection mode", "Set link priorities")
 	} else {
 		options = append(options, "Retry an interrupted pairing with the same device")
 	}
@@ -441,6 +540,12 @@ func (w wizard) manage(role string) error {
 		}
 		w.line("Saved %s mode.", mode)
 		return nil
+	case "5":
+		links, err := discoverHost()
+		if err != nil {
+			return err
+		}
+		return w.setPriority(priorityFile, links)
 	}
 	return w.start(role)
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.0
+
+- Set each link to Primary, Automatic, Secondary, Backup or Never from the Slate 7 dashboard or Linux client menu. Primary preserves the existing default.
+- See which links are on standby. Both ends apply priorities to traffic, copies and retries. Upgrade the server before using Secondary or Backup.
+
 ## 1.4.0
 
 - Pair a Linux server and one device with a ten-minute code. Install locally or over SSH from an extracted download.

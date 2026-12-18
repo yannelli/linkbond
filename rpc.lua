@@ -2,6 +2,56 @@ local uci = require 'uci'
 local json = require 'cjson'
 local M = {}
 local modes = { redundant = true, bonded = true, balanced = true }
+local priorities = { primary = true, auto = true, secondary = true, backup = true, never = true }
+
+local function valid_link(name)
+    return type(name) == 'string' and #name <= 32 and name:match('^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+end
+
+local function saved_priorities(c)
+    local result = {}
+    local saved = c:get('linkbond', 'main', 'priorities')
+    if type(saved) ~= 'string' then return result end
+    for entry in saved:gmatch('%S+') do
+        local name, priority = entry:match('^([^:]+):(.+)$')
+        if valid_link(name) and priorities[priority] then result[name] = priority end
+    end
+    return result
+end
+
+local function encode_priorities(values)
+    if type(values) ~= 'table' then return nil end
+    local names = {}
+    for name, priority in pairs(values) do
+        if #names >= 32 or not valid_link(name) or not priorities[priority] then return nil end
+        names[#names + 1] = name
+    end
+    table.sort(names)
+    for i, name in ipairs(names) do names[i] = name .. ':' .. values[name] end
+    return table.concat(names, ' ')
+end
+
+local function links(c)
+    local names, seen = {}, {}
+    local function add(name)
+        if valid_link(name) and not seen[name] then
+            names[#names + 1] = name
+            seen[name] = true
+        end
+    end
+    for _, name in ipairs({'wan', 'secondwan', 'wwan', 'tethering'}) do
+        if c:get('network', name, 'proto') then add(name) end
+    end
+    local file = io.open('/proc/gl-kmwan/status', 'r')
+    if file then
+        for line in file:lines() do
+            local name, index = line:match('^%s*(%S+)%s+%S+%s+(%S+)')
+            if tonumber(index) then add(name) end
+        end
+        file:close()
+    end
+    return names
+end
 
 local function ipv4(address)
     if type(address) ~= 'string' or #address > 15 or not address:match('^%d+%.%d+%.%d+%.%d+$') then return nil end
@@ -81,6 +131,8 @@ function M.get_config()
         paired = server and peer and key and cert,
         setupError = incomplete and 'Some pairing files are missing. Restore your LinkBond backup before continuing.' or '',
         devices = devices(c),
+        links = links(c),
+        priorities = saved_priorities(c),
         enabled = enabled,
         client = c:get('linkbond', 'main', 'client') or '',
         mode = modes[mode] and mode or 'redundant',
@@ -117,6 +169,11 @@ function M.set_config(p)
         or (p.profile ~= nil and type(p.profile) ~= 'string') then
         return { error = 'Check the LinkBond settings.' }
     end
+    local encoded
+    if p.priorities ~= nil then
+        encoded = encode_priorities(p.priorities)
+        if not encoded then return { error = 'Choose valid priorities for up to 32 links.' } end
+    end
     local c = uci.cursor()
     local profile = p.profile
     if not p.enabled and profile == saved_profile(c) then profile = nil end
@@ -136,6 +193,13 @@ function M.set_config(p)
         end
     elseif not c:set('linkbond', 'main', 'client', p.client) then
         return { error = 'Could not save the client address.' }
+    end
+    if encoded == '' then
+        if c:get('linkbond', 'main', 'priorities') and not c:delete('linkbond', 'main', 'priorities') then
+            return { error = 'Could not reset link priorities.' }
+        end
+    elseif encoded and not c:set('linkbond', 'main', 'priorities', encoded) then
+        return { error = 'Could not save link priorities.' }
     end
     if not c:set('linkbond', 'main', 'enabled', p.enabled and '1' or '0')
         or (p.mode and not c:set('linkbond', 'main', 'mode', p.mode))

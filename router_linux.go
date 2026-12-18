@@ -51,16 +51,19 @@ func (s *sample) measure(c *counters) totals {
 
 type pathReport struct {
 	totals
-	Name       string  `json:"name"`
-	Device     string  `json:"device"`
-	Online     bool    `json:"online"`
-	MPTCP      bool    `json:"mptcp"`
-	RTT        float64 `json:"rtt"`
-	Jitter     float64 `json:"jitter"`
-	MOS        float64 `json:"mos"`
-	Drops      uint64  `json:"drops"`
-	Reconnects uint64  `json:"reconnects"`
-	Error      string  `json:"error"`
+	Name              string  `json:"name"`
+	Device            string  `json:"device"`
+	Priority          string  `json:"priority"`
+	EffectivePriority string  `json:"effectivePriority"`
+	Standby           bool    `json:"standby"`
+	Online            bool    `json:"online"`
+	MPTCP             bool    `json:"mptcp"`
+	RTT               float64 `json:"rtt"`
+	Jitter            float64 `json:"jitter"`
+	MOS               float64 `json:"mos"`
+	Drops             uint64  `json:"drops"`
+	Reconnects        uint64  `json:"reconnects"`
+	Error             string  `json:"error"`
 }
 
 type report struct {
@@ -89,11 +92,12 @@ func (r report) save(file string) error {
 }
 
 type settings struct {
-	host    bool
-	enabled bool
-	client  string
-	mode    string
-	profile string
+	host       bool
+	enabled    bool
+	client     string
+	mode       string
+	profile    string
+	priorities map[string]string
 }
 
 func readSettings(host bool) (settings, error) {
@@ -104,6 +108,9 @@ func readSettings(host bool) (settings, error) {
 		s.mode = strings.TrimSpace(string(data))
 		if err == nil && s.mode != "balanced" && s.mode != "bonded" && s.mode != "redundant" {
 			err = errors.New("run linkbond setup to choose a valid mode")
+		}
+		if err == nil {
+			s.priorities, err = readPriorities(priorityFile)
 		}
 		return s, err
 	}
@@ -123,6 +130,11 @@ func readSettings(host bool) (settings, error) {
 			s.mode = v
 		case "linkbond.main.profile":
 			s.profile = v
+		case "linkbond.main.priorities":
+			s.priorities, err = parsePriorities(v)
+			if err != nil {
+				return s, err
+			}
 		}
 	}
 	return s, nil
@@ -273,10 +285,16 @@ func (s *session) close() {
 	s.tun.Close()
 }
 
-func (s *session) reconcile(ctx context.Context, links []uplink, server string, config *tls.Config) {
+func (s *session) reconcile(ctx context.Context, links []uplink, priorities map[string]string, config *tls.Config, r *report) error {
 	pending := make(map[string]uplink)
+	allowed := make([]uplink, 0, len(links))
 	for _, wan := range links {
+		if priorities[wan.Name] == "never" {
+			r.Paths = append(r.Paths, pathReport{Name: wan.Name, Device: wan.Device, Priority: "never", EffectivePriority: "never"})
+			continue
+		}
 		pending[wan.Device] = wan
+		allowed = append(allowed, wan)
 	}
 	for device, p := range s.paths {
 		if p.uplink != pending[device] {
@@ -284,15 +302,29 @@ func (s *session) reconcile(ctx context.Context, links []uplink, server string, 
 			delete(s.paths, device)
 		}
 	}
-	for _, wan := range links {
-		if s.paths[wan.Device] != nil {
-			continue
-		}
-		pc, cancel := context.WithCancel(ctx)
-		p := &path{uplink: wan, cancel: cancel}
-		s.paths[wan.Device] = p
-		go p.connect(pc, s.b, server, config)
+	if err := syncPins(r.Server, allowed); err != nil {
+		return err
 	}
+	s.b.mu.Lock()
+	defer s.b.mu.Unlock()
+	for _, wan := range allowed {
+		p := s.paths[wan.Device]
+		if p == nil {
+			pc, cancel := context.WithCancel(ctx)
+			p = &path{uplink: wan, cancel: cancel}
+			s.paths[wan.Device] = p
+			go p.connect(pc, s.b, r.Server, config)
+		}
+		switch effectivePriority(wan.Name, priorityFor(priorities, wan.Name)) {
+		case "secondary":
+			p.stats.tier = secondary
+		case "backup":
+			p.stats.tier = backup
+		default:
+			p.stats.tier = primary
+		}
+	}
+	return nil
 }
 
 func (s settings) route(server string, up bool) error {
@@ -317,23 +349,32 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 		return err
 	default:
 	}
-	if err := syncPins(r.Server, links); err != nil {
+	if err := s.reconcile(ctx, links, desired.priorities, config, r); err != nil {
 		return err
 	}
-	s.reconcile(ctx, links, r.Server, config)
 	r.Since = s.since
 	r.totals = s.last.measure(&s.b.counters)
 	r.Duplicates = s.b.duplicates.Load()
 	r.RemoteDuplicates = s.b.remoteDuplicates.Load()
-	var quality networkQuality
+	var quality, standby networkQuality
 	now := time.Now()
+	s.b.mu.Lock()
+	through := s.b.trafficTier(now)
 	for _, p := range s.paths {
 		snapshot := p.snapshot()
+		snapshot.Priority = priorityFor(desired.priorities, p.Name)
+		snapshot.EffectivePriority = effectivePriority(p.Name, snapshot.Priority)
 		if snapshot.Online {
-			snapshot.MOS = quality.include(now, p.stats.quality.Load())
+			group := &quality
+			if p.stats.tier > through && snapshot.TxRate == 0 && snapshot.RxRate == 0 {
+				snapshot.Standby = true
+				group = &standby
+			}
+			snapshot.MOS = group.include(now, p.stats.quality.Load())
 		}
 		r.Paths = append(r.Paths, snapshot)
 	}
+	s.b.mu.Unlock()
 	sort.Slice(r.Paths, func(i, j int) bool { return r.Paths[i].Device < r.Paths[j].Device })
 	s.autoRedundant = desired.mode == "balanced" && quality.useCopies(s.autoRedundant)
 	r.TargetMode = "redundant"
@@ -344,7 +385,7 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 	if active {
 		r.Mode = "bonded"
 	}
-	if quality.online == 0 {
+	if quality.online+standby.online == 0 {
 		if s.routed {
 			if err := desired.route(r.Server, false); err != nil {
 				return err
@@ -353,6 +394,9 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 		}
 		r.State = "connecting"
 		r.Message = "Waiting for a working WAN. Native routing is active."
+		if len(s.paths) == 0 && len(r.Paths) > 0 {
+			r.Message = "All available links are set to Never. Native routing is active."
+		}
 		return nil
 	}
 	if err := desired.route(r.Server, true); err != nil {
@@ -362,9 +406,12 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 	if pending {
 		r.State = "switching"
 		r.Message = "Waiting for the server to confirm the new mode."
-	} else if quality.online == 1 {
+	} else if quality.online <= 1 {
 		r.State = "single"
 		r.Message = "One path is connected. Waiting for another WAN."
+		if standby.online > 0 {
+			r.Message = "One link is in use. Other connected links are on standby."
+		}
 	} else if active {
 		r.State = "bonded"
 		r.Message = "Splitting traffic across WANs as they deliver data."
@@ -376,7 +423,7 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 		r.Message = "Balanced is sending copies until one WAN scores at least 4.0 for 20 seconds."
 	} else {
 		r.State = "redundant"
-		r.Message = "Sending a copy over every connected WAN."
+		r.Message = "Sending a copy over each active link."
 	}
 	return nil
 }

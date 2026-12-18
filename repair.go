@@ -74,11 +74,13 @@ func (b *bond) repair(from *lane, now time.Time) {
 		return
 	}
 	var target *lane
+	through := b.trafficTier(now)
 	for _, l := range b.lanes {
-		if l == from || now.Sub(l.feedbackAt) > 2*time.Second || l.stuck(now) || len(l.queue) == cap(l.queue) {
+		if l == from || l.stats.tier > through || !l.available(now) || len(l.queue) == cap(l.queue) {
 			continue
 		}
-		if target == nil || l.stats.rtt.Load() < target.stats.rtt.Load() {
+		if target == nil || l.stats.tier < target.stats.tier ||
+			(l.stats.tier == target.stats.tier && l.stats.rtt.Load() < target.stats.rtt.Load()) {
 			target = l
 		}
 	}

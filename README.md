@@ -6,7 +6,7 @@ LinkBond combines two or more internet connections through a Linux server you co
 
 For example, use hotel Wi-Fi and a phone’s cellular connection together. A single download can use both links. If the Wi-Fi drops, the download can continue over cellular with the same public IPv4 address.
 
-[Download LinkBond](https://github.com/yannelli/linkbond/releases/latest) · [Guided setup](#how-do-i-set-it-up) · [Compare alternatives](docs/speedify-openmptcprouter-alternatives.md) · [Modes](#which-mode-should-i-use) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
+[Download LinkBond](https://github.com/yannelli/linkbond/releases/latest) · [Guided setup](#how-do-i-set-it-up) · [Compare alternatives](docs/speedify-openmptcprouter-alternatives.md) · [Modes](#which-mode-should-i-use) · [Link priorities](#how-do-i-set-link-priorities) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
 
 <p align="center"><img src="docs/assets/dashboard.png" width="960" alt="LinkBond dashboard showing live traffic, two online connections and Balanced mode with example data"></p>
 
@@ -23,11 +23,11 @@ For example, use hotel Wi-Fi and a phone’s cellular connection together. A sin
 | Linux client | The same Linux platforms with systemd, TUN and `iproute2`. Each connection needs a distinct IPv4 address and a default route. |
 | Linux processors | x86-64 (Intel/AMD), ARM64 and ARMv7. The installer picks the binary automatically. |
 
-We [tested LinkBond 1.4.0 on a Slate 7](CONTRIBUTING.md#slate-7-upgrade-and-wi-fi-test) with one active WAN and an x86-64 VPS. Two 20.6 MB Wi-Fi downloads matched the direct copy byte for byte. We tested [failover with two virtual links](CONTRIBUTING.md#verification-scope-for-14). The dashboard previews use example data.
+We [tested LinkBond 1.5.0 on a Slate 7](CONTRIBUTING.md#slate-7-upgrade-to-150) with one active WAN and an x86-64 VPS. A 20.6 MB Wi-Fi download matched the direct copy byte for byte. In a separate [test with two virtual links](CONTRIBUTING.md#link-priority-checks-for-15), a download continued on Backup after Primary failed. The dashboard previews use example data.
 
 ## How do I set it up?
 
-On a Mac or Linux computer, [download `linkbond-1.4.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.4.0/linkbond-1.4.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
+On a Mac or Linux computer, [download `linkbond-1.5.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.5.0/linkbond-1.5.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
 
 ```sh
 sh setup.sh
@@ -85,11 +85,32 @@ LinkBond routes public IPv4 traffic. Local networks, IPv6 and guest Wi-Fi keep t
 | --- | --- |
 | **Balanced (Auto)** | Start here. It shares traffic for speed and sends extra copies when all paths stay poor. |
 | **Bonded (Max Speed)** | Downloads and uploads. A slow second connection may contribute little or even reduce speed. |
-| **Redundant** | Calls or remote sessions when reliability matters more than data usage. It tries to send each packet on each connection. |
+| **Redundant** | Calls or remote sessions when reliability matters more than data usage. It tries to send each packet on each active link. |
 
 On the router, choose a mode and click **Apply**. To add another server, turn off LinkBond, choose **Add server** and use the new server’s code. Select the server and click **Apply** to switch. A server change reconnects the tunnel. A mode change keeps the current session.
 
 On Linux, run `sudo linkbond setup` again to see status, switch modes or disconnect. [How routing, quality scores and fallback work](docs/operations.md)
+
+## How do I set link priorities?
+
+In LinkBond 1.5, keep both links on **Primary** for maximum speed. To save mobile data, set your broadband connection to **Primary** and your phone to **Secondary** for extra speed when needed, or **Backup** for outages only.
+
+- **Slate 7:** Open **Applications → LinkBond → Connection settings → Link priorities**. Choose a priority for each link and click **Apply**.
+- **Linux client:** Run `sudo linkbond setup`, choose **Set link priorities**, then select a link and its priority.
+
+<p align="center"><img src="docs/assets/priorities.png" width="960" alt="Slate 7 settings with WAN on Primary, Second WAN on Secondary and Tethering on Backup"></p>
+
+| Priority | When LinkBond uses the link |
+| --- | --- |
+| **Primary** (default) | Whenever available. Multiple primary links work together. |
+| **Automatic** | Uses Secondary for recognized modem and tethering interfaces, Primary for others. For a phone hotspot over Wi-Fi, choose its priority yourself. |
+| **Secondary** | Helps when the primary links are busy, slow or unavailable. |
+| **Backup** | Takes over when no primary or secondary link works. |
+| **Never** | Excludes the link from LinkBond, including health checks. |
+
+**Standby** means a link is connected and ready. It still uses a small amount of data for health checks. Priorities apply to uploads, downloads and redundant copies. If the tunnel goes down, the device’s normal routing can use any link, including one set to Never.
+
+[Upgrade the server first](docs/operations.md#upgrade-or-remove-linkbond). Secondary and Backup require 1.5 or later on both ends. [How priorities work](docs/operations.md#link-priorities)
 
 ## Common questions about internet bonding
 
@@ -99,7 +120,7 @@ Yes. Connect both services as active internet connections on the router or Linux
 
 ### Will my call stay connected if one internet connection drops?
 
-If another link to the same server stays online, LinkBond keeps the same public IPv4 address. A call can continue, though you may hear a brief gap. Redundant mode sends copies on both links to reduce interruptions. If all links fail or you switch servers, you may need to reconnect.
+If another link to the same server stays online, LinkBond keeps the same public IPv4 address. A call can continue, though you may hear a brief gap. With both links set to Primary, Redundant mode sends copies on both to reduce interruptions. If all links fail or you switch servers, you may need to reconnect.
 
 ### Do I need a subscription or a VPS?
 

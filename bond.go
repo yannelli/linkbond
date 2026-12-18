@@ -17,22 +17,23 @@ import (
 )
 
 const (
-	tunnel       = "tunbond"
-	clientIP     = "172.31.254.250"
-	serverIP     = "172.31.254.249"
-	mtu          = 1380
-	header       = 10 // 4-bit kind, 12-bit payload length, uint64 sequence, timestamp or receipt
-	dataStriped  = 0x1000
-	pingFrame    = 0x2000
-	pongFrame    = 0x3000
-	ackFrame     = 0x4000
-	pingSize     = 24 // requested mode generation, received bytes, path RTT
-	pongSize     = 33 // duplicates, MPTCP flag, skipped copies, active generation, received bytes
-	receiptBytes = 16 << 10
-	protocol     = "linkbond/3"
-	queueWait    = 250 * time.Millisecond
-	copyWait     = 4 * time.Millisecond
-	recordSize   = 16 << 10
+	tunnel         = "tunbond"
+	clientIP       = "172.31.254.250"
+	serverIP       = "172.31.254.249"
+	mtu            = 1380
+	header         = 10 // 4-bit kind, 12-bit payload length, uint64 sequence, timestamp or receipt
+	dataStriped    = 0x1000
+	pingFrame      = 0x2000
+	pongFrame      = 0x3000
+	ackFrame       = 0x4000
+	pingSize       = 24 // requested mode generation, received bytes, path RTT
+	pongSize       = 33 // duplicates, MPTCP flag, skipped copies, active generation, received bytes
+	receiptBytes   = 16 << 10
+	protocol       = "linkbond/4"
+	legacyProtocol = "linkbond/3"
+	queueWait      = 250 * time.Millisecond
+	copyWait       = 4 * time.Millisecond
+	recordSize     = 16 << 10
 )
 
 var (
@@ -66,6 +67,7 @@ func (w *window) accept(seq uint64) bool {
 type counters struct{ tx, rx atomic.Uint64 }
 type health struct {
 	counters
+	tier            linkTier // Protected by bond.mu, including changes on a live path.
 	drops, connects atomic.Uint64
 	online, mptcp   atomic.Bool
 	rtt, jitter     atomic.Int64
@@ -75,6 +77,7 @@ type health struct {
 
 type lane struct {
 	conn            *tls.Conn
+	legacy          bool
 	queue           chan []byte
 	stats           *health
 	stalled         bool // Only the TUN reader updates this flag.
@@ -133,6 +136,7 @@ func (b *bond) attach(id uint32, epoch [16]byte, l *lane) {
 	}
 	if old := b.lanes[id]; old != nil {
 		old.conn.NetConn().Close()
+		delete(b.lanes, id)
 		b.repair(old, time.Now())
 	}
 	b.lanes[id] = l
@@ -177,7 +181,13 @@ func (b *bond) sendPackets() error {
 			continue
 		}
 		sent, responsive := false, false
+		now := time.Now()
+		through := b.trafficTier(now)
 		for _, l := range b.lanes {
+			// A new v4 server lane has no priority until its first client probe.
+			if l.stats.tier > through || (b.server && !l.legacy && l.feedbackAt.IsZero()) {
+				continue
+			}
 			select {
 			case l.queue <- frame:
 				sent = true
@@ -189,7 +199,7 @@ func (b *bond) sendPackets() error {
 					l.stats.drops.Add(1)
 				} else {
 					busy = append(busy, l)
-					responsive = responsive || time.Since(l.feedbackAt) <= 2*time.Second
+					responsive = responsive || now.Sub(l.feedbackAt) <= 2*time.Second
 				}
 			}
 		}
@@ -264,15 +274,23 @@ func (b *bond) writer(ctx context.Context, l *lane, started time.Time) error {
 	var lastReceipt uint64
 	var batch [recordSize]byte
 	probe := func() error {
-		var ping [header + pingSize]byte
-		order.PutUint16(ping[:2], pingFrame|pingSize)
-		order.PutUint64(ping[2:], uint64(time.Since(started)))
+		var ping [header + pingSize + 1]byte
 		b.mu.Lock()
-		order.PutUint64(ping[header:], b.requested)
+		tier, generation := l.stats.tier, b.requested
 		b.mu.Unlock()
+		n := pingSize
+		if !l.legacy {
+			ping[header+pingSize] = byte(tier)
+			n++
+		} else if tier != primary {
+			return errPriorityServer
+		}
+		order.PutUint16(ping[:2], pingFrame|uint16(n))
+		order.PutUint64(ping[2:], uint64(time.Since(started)))
+		order.PutUint64(ping[header:], generation)
 		order.PutUint64(ping[header+8:], l.received.Load())
 		order.PutUint64(ping[header+16:], uint64(l.stats.rtt.Load()))
-		return l.write(ping[:])
+		return l.write(ping[:header+n])
 	}
 	if !b.server {
 		if err := probe(); err != nil {
@@ -360,7 +378,19 @@ func (b *bond) readFrames(id uint32, l *lane, started time.Time) error {
 				return err
 			}
 			continue
-		case kind == pingFrame && n == pingSize && b.server:
+		case kind == pingFrame && b.server:
+			if l.legacy {
+				if n != pingSize {
+					return errors.New("invalid legacy probe")
+				}
+			} else {
+				if n != pingSize+1 || linkTier(payload[pingSize]) > backup {
+					return errors.New("invalid link priority probe")
+				}
+				b.mu.Lock()
+				l.stats.tier = linkTier(payload[pingSize])
+				b.mu.Unlock()
+			}
 			gen, err := b.feedback(id, l, order.Uint64(payload), order.Uint64(payload[8:]))
 			if err != nil {
 				return err
@@ -436,8 +466,18 @@ func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *he
 	if err := conn.HandshakeContext(ctx); err != nil {
 		return err
 	}
-	if conn.ConnectionState().NegotiatedProtocol != protocol {
+	negotiated := conn.ConnectionState().NegotiatedProtocol
+	legacy := negotiated == legacyProtocol
+	if !legacy && negotiated != protocol {
 		return errors.New("incompatible protocol")
+	}
+	if legacy && !b.server {
+		b.mu.Lock()
+		tier := stats.tier
+		b.mu.Unlock()
+		if tier != primary {
+			return errPriorityServer
+		}
 	}
 	var hello [20]byte
 	var peer [16]byte
@@ -466,7 +506,7 @@ func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *he
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	l := &lane{conn: conn, stats: stats, queue: make(chan []byte, 512), receipt: make(chan struct{}, 1)}
+	l := &lane{conn: conn, legacy: legacy, stats: stats, queue: make(chan []byte, 512), receipt: make(chan struct{}, 1)}
 	b.attach(id, peer, l)
 	defer b.detach(id, l)
 	session, cancel := context.WithCancel(ctx)

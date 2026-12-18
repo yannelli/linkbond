@@ -2,8 +2,17 @@ const modes = { balanced: 'Balanced (Auto)', bonded: 'Bonded (Max Speed)', redun
 const modeHelp = {
   balanced: 'Shares traffic across connections and sends extra copies when quality drops.',
   bonded: 'Splits traffic across connections to favor speed.',
-  redundant: 'Uses more data to send a copy over each connection for reliability.'
+  redundant: 'Uses more data to send a copy over each active connection for reliability.'
 }
+const priorities = { primary: 'Primary', auto: 'Automatic', secondary: 'Secondary', backup: 'Backup', never: 'Never' }
+const priorityHelp = {
+  auto: 'Uses Secondary for modems and tethering, Primary for other links.',
+  secondary: 'Helps when Primary links slow down or fail.',
+  backup: 'Takes over only when no Primary or Secondary link works.',
+  never: 'LinkBond skips this link and sends no heartbeats.'
+}
+const linkNames = Object.assign(Object.create(null), { wan: 'WAN', secondwan: 'Second WAN', wwan: 'Wi-Fi repeater', tethering: 'Tethering' })
+const linkName = name => linkNames[name] || name
 const online = ['single', 'redundant', 'bonded']
 const colors = { rx: '#2269c4', tx: '#b75c11', good: '#10855c', waiting: '#c28117', bad: '#c43c44' }
 const css = `
@@ -60,7 +69,12 @@ const css = `
 
 function saved(config) {
   const { client, mode, profile } = config
-  return { single: !!client, client, mode, profile }
+  return { single: !!client, client, mode, profile, priorityChanges: null }
+}
+
+function samePriorities(a = {}, b = {}) {
+  const names = Object.keys(a)
+  return names.length === Object.keys(b).length && names.every(name => a[name] === b[name])
 }
 
 function connection({ enabled, profile, mode, status: s }) {
@@ -163,7 +177,8 @@ module.exports = {
           this.history.push({ at: s.updated, rx: s.rxRate, tx: s.txRate })
         }
         if (!sameSession || s.state !== previous.state || config.enabled !== old.enabled ||
-            config.profile !== old.profile || config.client !== old.client || config.mode !== old.mode) {
+            config.profile !== old.profile || config.client !== old.client || config.mode !== old.mode ||
+            !samePriorities(config.priorities, old.priorities)) {
           this.invalidateResult()
         }
         if (this.waiting && config.paired && s.servers && typeof s.servers[this.waiting] === 'string') {
@@ -242,6 +257,13 @@ module.exports = {
       const client = settings.single ? settings.client.trim() : ''
       const changes = { enabled, client, mode: settings.mode }
       if (action === 'apply' || enabled) changes.profile = settings.profile
+      if (settings.priorityChanges) {
+        changes.priorities = { ...this.config.priorities }
+        for (const [name, value] of Object.entries(settings.priorityChanges)) {
+          if (value === 'primary') delete changes.priorities[name]
+          else changes.priorities[name] = value
+        }
+      }
       if (!testing && settings.single && !client) {
         this.notice = 'Choose a device or enter its IPv4 address.'
         this.focus(this.$refs.address ? 'address' : 'linkbond-device')
@@ -321,9 +343,9 @@ module.exports = {
       }
       const messages = {
         off: 'Devices use their usual internet connection. Turn on LinkBond to connect.',
-        connecting: 'Devices use their usual connection. Check your internet connections and the server.',
-        single: 'One connection is working. LinkBond will retry the others.',
-        redundant: mode === 'balanced' ? 'Balanced switched to Redundant mode to send copies over each connection.' : 'Redundant mode sends a copy over each connection.',
+        connecting: s.message || 'Devices use their usual connection. Check your internet connections and the server.',
+        single: 'LinkBond is using one connection.',
+        redundant: mode === 'balanced' ? 'Balanced switched to Redundant mode to send copies over each active link.' : 'Redundant mode sends a copy over each active link.',
         bonded: mode === 'balanced' ? 'Balanced is using Bonded mode to share traffic.' : 'Bonded mode shares traffic across your internet connections.',
         switching: 'Waiting for the server to confirm the change.',
         reconnecting: 'Devices use their usual connection until the server responds.'
@@ -357,6 +379,29 @@ module.exports = {
         h('div', { attrs: { role: 'status' }, class: { 'lb-alert': !!this.result } }, this.result),
         setupError ? h('div', { class: 'lb-alert', attrs: { role: 'alert' } }, setupError) : null,
         this.notice && (setupError || !Object.keys(servers).length) ? h('div', { class: 'lb-alert', attrs: { role: 'alert' } }, this.notice) : null
+      ])
+    },
+    priorityFields(h, edits, disabled) {
+      const { links, status } = this.config
+      const current = Object.assign(Object.create(null), this.config.priorities)
+      const selected = Object.assign(Object.create(null), current, edits)
+      const names = new Set(Array.isArray(links) ? links : [])
+      if (Array.isArray(status.paths)) for (const path of status.paths) names.add(path.name)
+      for (const name of Object.keys(selected)) names.add(name)
+      if (!names.size) return null
+      const change = (name, value) => {
+        const updates = { ...edits, [name]: value }
+        if (value === (current[name] || 'primary')) delete updates[name]
+        this.edit({ priorityChanges: Object.keys(updates).length ? updates : null })
+      }
+      return h('div', { class: 'lb-rule' }, [
+        h('h3', { class: 'lb-title' }, 'Link priorities'),
+        h('div', { class: 'lb-note' }, 'Standby links still send heartbeats. If the tunnel goes down, the router can use any link.'),
+        h('div', { class: 'lb-grid lb-gap' }, [...names].map(name => {
+          const value = selected[name] || 'primary'
+          return select(h, 'linkbond-priority-' + name, linkName(name), value, priorities,
+            priority => change(name, priority), disabled, priorityHelp[value])
+        }))
       ])
     },
     settingsForm(h, settings, servers, selected, heading) {
@@ -394,6 +439,7 @@ module.exports = {
           })) : null,
           h('div', { class: 'lb-note', style: { alignSelf: 'center' } }, 'Reserve the device’s IPv4 address in LAN settings so this rule stays with it.')
         ]) : null,
+        this.priorityFields(h, settings.priorityChanges, busy),
         this.waiting ? h('div', { class: 'lb-gap', attrs: { role: 'status' } }, 'Paired. Waiting for the router to load the new server…') : null,
         h('div', { attrs: { role: 'status' }, class: { 'lb-alert': !!this.notice } }, this.notice),
         start || this.draft ? h('div', { class: 'lb-row lb-rule' }, [
@@ -466,28 +512,35 @@ module.exports = {
       const duration = Math.max(0, s.updated - s.since)
       const elapsed = [Math.floor(duration / 3600), Math.floor(duration / 60) % 60, duration % 60]
         .map(part => String(part).padStart(2, '0')).join(':')
-      const name = p => ({ wan: 'WAN', secondwan: 'Second WAN' }[p.name] || p.name)
+      const included = paths.filter(p => p.priority !== 'never')
       const latency = (p, key) => p.online && p.rtt > 0 ? p[key].toFixed(1) + ' ms' : '–'
       const speed = (key, label) => h('div', [
         h('div', [dot(h, colors[key]), label]),
         h('div', { class: 'lb-speed' }, rate(s[key + 'Rate'])), muted(h, total(s[key]) + ' this session')
       ])
-      const path = p => h('div', { class: 'lb-rule', key: p.device }, [
-        h('div', { class: 'lb-header' }, [h('strong', [dot(h, p.online ? colors.good : colors.bad), name(p)]),
-          muted(h, p.online ? 'Online' + (p.rtt > 0 ? ' · ' + latency(p, 'rtt') + ' delay' : '') : 'Offline · Retrying…')]),
-        h('div', { class: 'lb-rates' }, ['rx', 'tx'].map(key => h('div', [
-          h('b', { style: { color: colors[key] }, attrs: { role: 'img', 'aria-label': key === 'rx' ? 'Download' : 'Upload' } }, key === 'rx' ? '↓ ' : '↑ '),
-          rate(p[key + 'Rate']), h('div', { class: 'lb-muted' }, total(p[key]) + (key === 'rx' ? ' received' : ' sent'))
-        ])))
-      ])
+      const path = p => {
+        const excluded = p.priority === 'never'
+        const color = excluded ? 'var(--text-weak)' : p.online ? colors.good : colors.bad
+        const state = excluded ? 'Never' : p.standby ? 'Standby' : p.online ? 'Online' : 'Offline · Retrying…'
+        const priority = priorities[p.effectivePriority || p.priority]
+        return h('div', { class: 'lb-rule', key: p.device }, [
+          h('div', { class: 'lb-header' }, [h('strong', [dot(h, color), linkName(p.name)]),
+            muted(h, state + (p.online && p.rtt > 0 ? ' · ' + latency(p, 'rtt') + ' delay' : ''))]),
+          excluded ? muted(h, 'Excluded from LinkBond') : priority ? muted(h, priority) : null,
+          p.error ? h('div', { class: 'lb-note' }, p.error) : null,
+          excluded ? null : h('div', { class: 'lb-rates' }, ['rx', 'tx'].map(key => h('div', [
+            h('b', { style: { color: colors[key] }, attrs: { role: 'img', 'aria-label': key === 'rx' ? 'Download' : 'Upload' } }, key === 'rx' ? '↓ ' : '↑ '),
+            rate(p[key + 'Rate']), h('div', { class: 'lb-muted' }, total(p[key]) + (key === 'rx' ? ' received' : ' sent'))
+          ])))
+        ])
+      }
       const metric = (label, value) => h('div', { class: 'lb-header' }, [muted(h, label), h('span', value)])
       const details = p => h('div', { key: p.device }, [
-        h('strong', name(p) + ' · ' + p.device),
+        h('strong', linkName(p.name) + ' · ' + p.device),
         metric('Transport', p.online ? (p.mptcp ? 'MPTCP' : 'TCP fallback') : 'Offline'),
         metric('RTT', latency(p, 'rtt')), metric('Jitter', latency(p, 'jitter')),
         metric('Skipped copies', p.drops.toLocaleString()), metric('Reconnects', p.reconnects.toLocaleString()),
-        metric('Est. MOS', p.online && p.mos > 0 ? p.mos.toFixed(2) : '–'),
-        p.error ? h('div', { class: 'lb-note' }, p.error) : null
+        metric('Est. MOS', p.online && p.mos > 0 ? p.mos.toFixed(2) : '–')
       ])
       return h('div', [
         h('div', { class: 'lb-split' }, [
@@ -498,7 +551,7 @@ module.exports = {
           ]),
           h('div', [
             h('div', { class: 'lb-header' }, [h('h2', { class: 'lb-title' }, 'Internet connections'),
-              muted(h, paths.filter(p => p.online).length + ' of ' + paths.length + ' online')]),
+              included.length ? muted(h, included.filter(p => p.online).length + ' of ' + included.length + ' online') : null]),
             ...paths.map(path),
             paths.length ? null : h('div', { class: 'lb-note' }, 'Connect a WAN in the router’s Internet settings.')
           ])
@@ -509,7 +562,7 @@ module.exports = {
             h('strong', 'Session'), metric('Server IPv4', s.server), metric('Active mode', modes[s.mode]),
             metric('Download duplicates', s.duplicates.toLocaleString()), metric('Upload duplicates', s.remoteDuplicates.toLocaleString()),
             h('div', { class: 'lb-note' }, s.message)
-          ]), ...paths.map(details)])
+          ]), ...included.map(details)])
         ])
       ])
     }

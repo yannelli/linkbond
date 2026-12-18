@@ -18,8 +18,11 @@ function dashboard(t, config = fresh) {
       return Promise.resolve(this.reply)
     },
     text() {
+      this.actions = {}
       return view.render.call(this, (tag, data, children) => {
         if (tag === 'style') return ''
+        if (tag === 'select') this.actions[data.attrs.id] = value => data.on.change({ target: { value } })
+        if (tag === 'gl-button') this.actions[children] = data.on.click
         const content = children === undefined ? data : children
         return Array.isArray(content) ? content.join(' ') : typeof content === 'string' ? content : ''
       })
@@ -109,6 +112,55 @@ test('adding a uniquely named server while off keeps the saved selection', async
   assert.equal(vm.config.profile, 'vps')
   assert.equal(vm.draft, null)
   assert.match(vm.text(), /Server added/)
+})
+
+test('link edits survive polling, merge with saved links and reset to Primary', async t => {
+  const vm = dashboard(t, { ...off, links: ['wan', 'secondwan'], priorities: { unplugged: 'never' } })
+  assert.match(vm.text(), /Link priorities.*WAN.*Second WAN.*unplugged/)
+  vm.actions['linkbond-priority-wan']('secondary')
+  assert.match(vm.text(), /Helps when Primary/)
+  vm.actions['linkbond-priority-wan']('primary')
+  assert.equal(vm.draft, null)
+  vm.text()
+  vm.actions['linkbond-priority-secondwan']('backup')
+  vm.nextConfig = { ...off, links: {}, priorities: { unplugged: 'never', modem_1: 'auto' } }
+  await vm.refresh()
+  assert.match(vm.text(), /Second WAN.*Takes over/)
+  vm.actions['linkbond-priority-unplugged']('primary')
+  vm.edit({ mode: 'balanced' })
+  vm.text()
+  vm.reply = { ok: true }
+  await vm.actions.Apply()
+  assert.deepEqual(vm.calls[0].params, { enabled: false, client: '', profile: 'vps', mode: 'balanced',
+    priorities: { modem_1: 'auto', secondwan: 'backup' } })
+  assert.equal(vm.draft, null)
+  vm.text()
+  vm.actions['linkbond-priority-modem_1']('primary')
+  vm.text()
+  vm.actions.Cancel()
+  assert.equal(vm.draft, null)
+  assert.equal(vm.calls.length, 1)
+  assert.match(vm.text(), /Uses Secondary for modems/)
+})
+
+test('single link status distinguishes standby, Never and path errors', t => {
+  const totals = { tx: 0, rx: 0, txRate: 0, rxRate: 0, drops: 0, reconnects: 0 }
+  const error = 'Upgrade the LinkBond server to 1.5 or later for Secondary and Backup.'
+  const paths = [
+    { ...totals, name: 'wan', online: true, priority: 'primary' },
+    { ...totals, name: 'modem_1', online: true, priority: 'auto', effectivePriority: 'secondary', standby: true },
+    { ...totals, name: 'secondwan', priority: 'backup', error },
+    { ...totals, name: 'tethering', priority: 'never' }
+  ]
+  const status = { ...off.status, ...totals, paths, state: 'single', mode: 'redundant', since: 1, updated: 2,
+    duplicates: 0, remoteDuplicates: 0 }
+  const vm = dashboard(t, { ...off, enabled: true, status })
+  const text = vm.text()
+  assert.match(text, /2 of 3 online.*modem_1.*Standby.*Secondary/)
+  assert.match(text, /Upgrade the LinkBond server.*Technical details/)
+  assert.match(text, /Tethering.*Never.*Excluded from LinkBond/)
+  assert.equal(text.match(/Retrying/g).length, 1)
+  assert.ok(vm.actions['linkbond-priority-wan'])
 })
 
 test('a changed connection discards a pending test and old traffic samples', async t => {
