@@ -1,0 +1,9 @@
+.DS_Store
+/dist/
+/linkbond
+/*.test
+*.pem
+*.ipk
+__pycache__/
+/PLAN.md
+/dashboard.png

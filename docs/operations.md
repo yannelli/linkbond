@@ -1,0 +1,60 @@
+# Running LinkBond
+
+[Guided setup](../README.md#how-do-i-set-it-up) · [Performance](../PERFORMANCE.md) · [Build from source](../CONTRIBUTING.md)
+
+## Routing scope
+
+A server accepts one client identity. A router shares that identity across its selected main LAN devices. A Linux client covers the computer where it runs. The two clients need separate servers if both must connect independently.
+
+The client opens a TLS 1.3 connection per usable uplink. Each socket requests MPTCP and can use ordinary TCP when the path does not negotiate it. Both ends use `tunbond` at MTU 1380. LinkBond reserves `172.31.254.249` for the server and `172.31.254.250` for the client. Choose a server without a route covering those addresses. For instance, a cloud subnet covering `172.31.0.0/16` conflicts with the tunnel.
+
+Client IPv4 rules use protocol 231. Priority 32079 selects a source-to-server table (33000 plus the interface index). Table 32080 carries public IPv4 traffic after a path answers its heartbeat. Earlier policy rules such as those from Tailscale take precedence. When no path responds, the client removes its traffic policy and continues trying each connection. A change of public address can interrupt open sessions.
+
+**GL.iNet.** Priority 32080 selects traffic from `br-lan` and explicit local probes bound to `tunbond`. The router manages nftables table `ip linkbond` and one `linkbond-lan4` rule in `inet fw4 forward_lan`. IPv6, guest networks, private destinations and upstream DNS requests from the router keep their normal routes. Auto SOCKS and active `wgclient*` or `ovpnclient*` interfaces pause LinkBond. For one-device use, reserve the chosen IPv4 address in LAN settings. The rule follows the address even if DHCP assigns it to a different device.
+
+**Linux.** The client discovers active IPv4 default routes in the main table. Priorities 32080 and 32081 preserve more specific routes, port 22 SSH, the server address, private and reserved destinations, and applications bound to a native address. Only locally originated traffic uses the client. It does not forward a LAN. Interface indexes must be below 1000. To inspect a decision, use `ip -4 route get 1.1.1.1` and `ip -4 rule show`.
+
+**Guided server.** The systemd unit runs a network helper before starting the server and after stopping it. The helper requires a dedicated machine, a single main IPv4 default route, `iproute2`, `nftables`, `flock` and TUN. When forwarding was off, the helper blocks unrelated IPv4 forwarding before turning it on and restores the old setting on stop. The `inet linkbond_server` table blocks tunnel access to local services and LANs and masquerades the tunnel client through the default interface. Existing firewall policies still apply. Allow TCP 65461 and forwarding for the tunnel in those policies. Stop LinkBond before reloading a firewall that flushes the ruleset. Restart after changing the server’s default interface or LAN subnets.
+
+## Pairing and status
+
+Run `sudo linkbond setup` again to manage a guided Linux installation. The wizard uses the same port as the tunnel. While pairing, a code carries the IPv4 address, a 128-bit SHA-256 certificate fingerprint prefix and a random 128-bit secret. The client verifies the server certificate before sending the secret. TLS verifies possession of each side’s private key. The server accepts one client, closes the pairing listener and starts the mutually authenticated tunnel. Retrying an interrupted pairing requires the original client certificate.
+
+`/etc/linkbond` contains each machine’s `key.pem` and `local.pem`, plus the other machine’s `peer.pem`. The client stores the first server address in `server`, its name in `label` and additional router profiles in `servers.json` with public certificates under `peers/`. The first profile ID remains `vps` for older installations. The server address is a fixed IPv4 address. If it changes, stop LinkBond, update `server` or the corresponding `address` in `servers.json` and restart the client service.
+
+On Linux, check `sudo linkbond status`, `systemctl status linkbond` and `journalctl -u linkbond`. The guided client stores its choice in `/etc/linkbond/mode` and writes `/run/linkbond/status.json`. On a router, use `uci show linkbond`, `head /var/run/linkbond.json` and `logread -e linkbond`. The router stores settings in `/etc/config/linkbond`. On the server, `ss -nMi 'sport = :65461'` shows established MPTCP connections. Use `ss -nt` for TCP fallback.
+
+The wizard suggests a server IPv4 address using `https://ip.openmptcprouter.com`. The Linux connection check and the router’s **Test connection** use the same site through the tunnel. For a private server address, the public exit can differ. The router test covers the router’s path. Check a selected LAN device separately.
+
+## How to read the dashboard
+
+- **Balanced (Auto)** starts in Bonded. With at least two connected paths, it switches to Redundant after every path scores below 3.6 for six seconds. It returns to Bonded when one path holds 4.0 or higher for 20 seconds. A late heartbeat interrupts the recovery timer. With one connection, traffic uses that link alone.
+- **Estimated MOS** approximates conversational quality to the server on a scale of 1 to 4.5. A simplified G.107 model uses heartbeat delay, jitter, a 10 ms packet interval and a 20 ms base buffer. Each reply over 400 ms among the last 20 adds five percentage points to the late estimate. TCP retransmissions can hide actual loss. A dash means no recent measurement.
+- **Bonded** estimates arrival times from each connection’s RTT, delivery rate and unconfirmed bytes. It can retry up to 512 recent unconfirmed packets per path on another connection. The receiver can hold 2,048 out-of-order packets and releases them after 150 ms without progress.
+- **Redundant** attempts to send copies on all working connections. If a queue is full it waits up to 250 ms. When another connection accepted the packet and all waiting paths have been silent for two seconds, the wait drops to 4 ms. A slow queue can skip copies until it drains to half capacity.
+- **Traffic** counts unique inner IPv4 bytes. Individual connection totals include copies and retries. The chart covers up to a minute while open. A skipped copy is a queue rejection. For kernel drops before LinkBond reads a packet, use `ip -s link show tunbond` at each end.
+
+## Upgrade or remove LinkBond
+
+Save `/etc/linkbond` separately on each device. Keep a copy of the previous binary on each server and the previous router package and `/etc/config/linkbond` on the router. Keep backups private.
+
+- **Guided Linux installation:** Run `sh setup.sh server` or `sh setup.sh client` from the new download. Choose **Update from this copy and restart**. The installer preserves the keys. Use a saved release the same way to roll back. To stop automatic startup, choose **Disconnect and turn off automatic startup**.
+- **Router:** Turn off LinkBond and wait for **Disconnected** to finish route cleanup. Run `sh setup.sh router` again. Reload the admin page. Check the server, devices and mode before switching it on. To install a saved older package over SSH, use `opkg install --force-downgrade /tmp/linkbond-previous.ipk`. To remove the app after disconnecting, run `opkg remove gl-sdk4-ui-linkbond`.
+- **Manual Linux server (including 1.3):** Keep the existing unit, networking and credentials. From a verified download run `sudo install -m 755 linkbond-linux-amd64 /usr/local/bin/linkbond.next`, `sudo mv /usr/local/bin/linkbond.next /usr/local/bin/linkbond`, then `sudo systemctl restart linkbond`. Substitute `arm64` or `armv7` as needed. Restore the old executable the same way to roll back. The original `linkbond/3` transport supports versions 1.1 through 1.4. Upgrade both ends to use the latest behavior.
+- **Remove a guided Linux installation:** Run `sudo systemctl disable --now linkbond`. Verify that `tunbond` is gone. Remove `/etc/systemd/system/linkbond.service`, `/usr/local/bin/linkbond` and, on a guided server, `/usr/local/libexec/linkbond-server-network`. Run `sudo systemctl daemon-reload`. Remove the port forward if retiring the server. Keep the pairing directory for a reinstall or remove it separately when retiring the identity.
+
+## Manual pairing for managed networks
+
+On a dedicated Linux server where you already manage forwarding, filtering and NAT, install the correct Linux binary as `/usr/local/bin/linkbond` (0755) and `linkbond.service` as `/etc/systemd/system/linkbond.service` (0644). The standalone unit leaves networking to you. The guided installer adds the network helper automatically. For a separate unprivileged container, pass through `/dev/net/tun`, enable IPv4 forwarding and provide NAT for `172.31.254.250` on the egress interface. `container.nft` is an example only for a dedicated `eth0` container managed from its host. Its default input policy blocks SSH.
+
+For a new manual pairing only, run `linkbond keygen` as root on each device and exchange only `local.pem` over authenticated SSH. Save the other device’s certificate as `/etc/linkbond/peer.pem`. On the router put the server IPv4 address on one line in `/etc/linkbond/server`. On the server run `sudo systemctl daemon-reload` and `sudo systemctl enable --now linkbond`. Restart `/etc/init.d/linkbond` on the router with the app switched off.
+
+To add an extra manual router profile, save that server’s public certificate as `/etc/linkbond/peers/home.pem`, give the server the same router certificate and add a matching entry to `/etc/linkbond/servers.json`. Keep existing entries. Profile IDs start with a lowercase letter and contain up to 32 lowercase letters, digits, underscores or hyphens. `vps` is reserved.
+
+```json
+{
+  "home": {"label": "Home", "address": "203.0.113.22"}
+}
+```
+
+Replace the example address, restart `/etc/init.d/linkbond` with the app off and choose the new server. For a server behind a gateway, verify the external port forward and the gateway’s NAT loopback if a client also connects from inside that network.

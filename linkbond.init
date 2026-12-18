@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+
+export START=99 STOP=10 USE_PROCD=1
+
+start_service() {
+    [ -s /etc/linkbond/key.pem ] && [ -s /etc/linkbond/peer.pem ] && [ -s /etc/linkbond/server ] || return 0
+    procd_open_instance
+    procd_set_param command /usr/bin/linkbond router
+    procd_set_param respawn 3600 5 0
+    procd_set_param stderr 1
+    procd_set_param term_timeout 15
+    procd_close_instance
+}
+
+service_stopped() {
+    /usr/libexec/linkbond-routes down
+}

@@ -1,0 +1,488 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	tunnel       = "tunbond"
+	clientIP     = "172.31.254.250"
+	serverIP     = "172.31.254.249"
+	mtu          = 1380
+	header       = 10 // 4-bit kind, 12-bit payload length, uint64 sequence, timestamp or receipt
+	dataStriped  = 0x1000
+	pingFrame    = 0x2000
+	pongFrame    = 0x3000
+	ackFrame     = 0x4000
+	pingSize     = 24 // requested mode generation, received bytes, path RTT
+	pongSize     = 33 // duplicates, MPTCP flag, skipped copies, active generation, received bytes
+	receiptBytes = 16 << 10
+	protocol     = "linkbond/3"
+	queueWait    = 250 * time.Millisecond
+	copyWait     = 4 * time.Millisecond
+	recordSize   = 16 << 10
+)
+
+var (
+	order      = binary.BigEndian
+	routerAddr = netip.MustParseAddr(clientIP)
+	vpsAddr    = netip.MustParseAddr(serverIP)
+	cgnat      = netip.MustParsePrefix("100.64.0.0/10")
+)
+
+type window struct {
+	high  uint64
+	slots [65536]uint64
+}
+
+// A later copy may arrive long after the fast path has advanced the window.
+func (w *window) accept(seq uint64) bool {
+	if seq == 0 || (seq <= w.high && w.high-seq >= uint64(len(w.slots))) {
+		return false
+	}
+	i := seq % uint64(len(w.slots))
+	if w.slots[i] == seq {
+		return false
+	}
+	w.slots[i] = seq
+	if seq > w.high {
+		w.high = seq
+	}
+	return true
+}
+
+type counters struct{ tx, rx atomic.Uint64 }
+type health struct {
+	counters
+	drops, connects atomic.Uint64
+	online, mptcp   atomic.Bool
+	rtt, jitter     atomic.Int64
+	quality         atomic.Pointer[probeQuality]
+	problem         atomic.Value
+}
+
+type lane struct {
+	conn            *tls.Conn
+	queue           chan []byte
+	stats           *health
+	stalled         bool // Only the TUN reader updates this flag.
+	assigned, acked uint64
+	feedbackAt      time.Time
+	progressAt      time.Time
+	resumeAt        time.Time
+	rate            deliveryRate
+	baseRTT         time.Duration
+	baseAt          time.Time
+	pending         repairWindow
+	received        atomic.Uint64
+	partialReceipts atomic.Bool
+	receipt         chan struct{}
+}
+
+type bond struct {
+	tun               io.ReadWriter
+	server            bool
+	epoch             [16]byte
+	mu                sync.Mutex
+	peer              [16]byte
+	lanes             map[uint32]*lane
+	seen              window
+	requested, active uint64
+	sequence          uint64
+	space             chan struct{}
+	reorder           reorderQueue
+	rate              deliveryRate
+	counters
+	duplicates, remoteDuplicates atomic.Uint64
+}
+
+func newBond(tun io.ReadWriter, server bool) *bond {
+	b := &bond{tun: tun, server: server, lanes: make(map[uint32]*lane), space: make(chan struct{}, 1)}
+	rand.Read(b.epoch[:])
+	return b
+}
+
+func (b *bond) attach(id uint32, epoch [16]byte, l *lane) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.peer != epoch {
+		for k, other := range b.lanes {
+			other.conn.NetConn().Close()
+			delete(b.lanes, k)
+		}
+		b.seen = window{}
+		b.reorder.reset()
+		b.active = 0
+		b.sequence = 0
+		b.rate = deliveryRate{}
+		b.duplicates.Store(0)
+		b.peer = epoch
+		b.remoteDuplicates.Store(0)
+	}
+	if old := b.lanes[id]; old != nil {
+		old.conn.NetConn().Close()
+		b.repair(old, time.Now())
+	}
+	b.lanes[id] = l
+}
+
+func (b *bond) detach(id uint32, l *lane) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.lanes[id] == l {
+		delete(b.lanes, id)
+		b.repair(l, time.Now())
+	}
+	l.stats.online.Store(false)
+}
+
+func (b *bond) sendPackets() error {
+	defer b.reorder.reset()
+	var buf [mtu + header + 1]byte
+	var busy []*lane
+	for {
+		n, err := b.tun.Read(buf[header:])
+		if err != nil {
+			return err
+		}
+		// An address the peer rejects would leave a hole in its reorder queue.
+		if n > mtu || !validPacket(buf[header:header+n], !b.server) {
+			continue
+		}
+		frame := append([]byte(nil), buf[:header+n]...)
+		b.tx.Add(uint64(n))
+		b.mu.Lock()
+		if len(b.lanes) == 0 {
+			b.mu.Unlock()
+			continue
+		}
+		b.sequence++
+		order.PutUint16(frame, uint16(n))
+		order.PutUint64(frame[2:], b.sequence)
+		if b.active&1 != 0 {
+			b.stripe(frame)
+			b.mu.Unlock()
+			continue
+		}
+		sent, responsive := false, false
+		for _, l := range b.lanes {
+			select {
+			case l.queue <- frame:
+				sent = true
+				if l.stalled && len(l.queue) <= cap(l.queue)/2 {
+					l.stalled = false
+				}
+			default:
+				if l.stalled {
+					l.stats.drops.Add(1)
+				} else {
+					busy = append(busy, l)
+					responsive = responsive || time.Since(l.feedbackAt) <= 2*time.Second
+				}
+			}
+		}
+		b.mu.Unlock()
+		// Keep pacing to responsive backups. Only cut the grace period when
+		// another copy is on its way and all full queues have lost feedback.
+		if len(busy) > 0 {
+			grace := queueWait
+			if sent && !responsive {
+				grace = copyWait
+			}
+			wait, cancel := context.WithTimeout(context.Background(), grace)
+			for _, l := range busy {
+				select {
+				case l.queue <- frame:
+				case <-wait.Done():
+					l.stalled = true
+					l.stats.drops.Add(1)
+				}
+			}
+			cancel()
+			clear(busy)
+			busy = busy[:0]
+		}
+	}
+}
+
+func validPacket(packet []byte, server bool) bool {
+	if len(packet) < 20 || packet[0]>>4 != 4 || int(order.Uint16(packet[2:4])) != len(packet) {
+		return false
+	}
+	src := netip.AddrFrom4([4]byte(packet[12:16]))
+	dst := netip.AddrFrom4([4]byte(packet[16:20]))
+	if !server {
+		return dst == routerAddr
+	}
+	return src == routerAddr && (dst == vpsAddr || (dst.IsGlobalUnicast() && !dst.IsPrivate() && !cgnat.Contains(dst)))
+}
+
+func (b *bond) deliver(id uint32, l *lane, seq uint64, packet []byte, striped bool) error {
+	if !validPacket(packet, b.server) {
+		return nil
+	}
+	l.stats.rx.Add(uint64(len(packet)))
+	b.mu.Lock()
+	if b.lanes[id] != l {
+		b.mu.Unlock()
+		return net.ErrClosed
+	}
+	if !b.seen.accept(seq) {
+		b.mu.Unlock()
+		b.duplicates.Add(1)
+		return nil
+	}
+	b.reorder.Lock()
+	b.mu.Unlock()
+	defer b.reorder.Unlock()
+	return b.output(seq, packet, striped)
+}
+
+func (l *lane) write(frame []byte) error {
+	l.conn.SetWriteDeadline(time.Now().Add(4 * time.Second))
+	_, err := l.conn.Write(frame)
+	return err
+}
+
+func (b *bond) writer(ctx context.Context, l *lane, started time.Time) error {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	check := time.NewTicker(20 * time.Millisecond)
+	defer check.Stop()
+	var lastReceipt uint64
+	var batch [recordSize]byte
+	probe := func() error {
+		var ping [header + pingSize]byte
+		order.PutUint16(ping[:2], pingFrame|pingSize)
+		order.PutUint64(ping[2:], uint64(time.Since(started)))
+		b.mu.Lock()
+		order.PutUint64(ping[header:], b.requested)
+		b.mu.Unlock()
+		order.PutUint64(ping[header+8:], l.received.Load())
+		order.PutUint64(ping[header+16:], uint64(l.stats.rtt.Load()))
+		return l.write(ping[:])
+	}
+	if !b.server {
+		if err := probe(); err != nil {
+			return err
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+			if !b.server {
+				if err := probe(); err != nil {
+					return err
+				}
+			}
+		case now := <-check.C:
+			b.checkProgress(now)
+		case <-l.receipt:
+		case frame := <-l.queue:
+			available := len(l.queue)
+			if available == cap(l.queue)-1 {
+				b.wakeSender()
+			}
+			// Drain only frames already waiting. An isolated packet never waits for a batch.
+			payload := len(frame) - header
+			if available > 0 {
+				frame = append(batch[:0], frame...)
+				for available > 0 && len(frame)+header+mtu <= len(batch) {
+					next := <-l.queue
+					frame = append(frame, next...)
+					payload += len(next) - header
+					available--
+				}
+			}
+			if err := l.write(frame); err != nil {
+				return err
+			}
+			l.stats.tx.Add(uint64(payload))
+			continue
+		}
+		if total := l.received.Load(); total != lastReceipt {
+			var ack [header]byte
+			order.PutUint16(ack[:2], ackFrame)
+			order.PutUint64(ack[2:], total)
+			if err := l.write(ack[:]); err != nil {
+				return err
+			}
+			lastReceipt = total
+		}
+	}
+}
+
+func (b *bond) readFrames(id uint32, l *lane, started time.Time) error {
+	reader := bufio.NewReaderSize(l.conn, 32768)
+	var buf [header + mtu]byte
+	var lastRTT, jitter time.Duration
+	var quality probeQuality
+	var lastReceipt uint64
+	var mptcp bool
+	if b.server {
+		mptcp, _ = l.conn.NetConn().(*net.TCPConn).MultipathTCP()
+	}
+	for {
+		if _, err := io.ReadFull(reader, buf[:header]); err != nil {
+			return err
+		}
+		field := order.Uint16(buf[:2])
+		kind, n := field&0xf000, int(field&0xfff)
+		seq := order.Uint64(buf[2:header])
+		if n > mtu {
+			return errors.New("frame too large")
+		}
+		payload := buf[header : header+n]
+		if _, err := io.ReadFull(reader, payload); err != nil {
+			return err
+		}
+		switch {
+		case kind == ackFrame && n == 0:
+			if seq > lastReceipt && seq/receiptBytes == lastReceipt/receiptBytes {
+				l.partialReceipts.Store(true)
+			}
+			lastReceipt = seq
+			if _, err := b.feedback(id, l, 0, seq); err != nil {
+				return err
+			}
+			continue
+		case kind == pingFrame && n == pingSize && b.server:
+			gen, err := b.feedback(id, l, order.Uint64(payload), order.Uint64(payload[8:]))
+			if err != nil {
+				return err
+			}
+			l.stats.rtt.Store(int64(min(order.Uint64(payload[16:]), uint64(6*time.Second))))
+			order.PutUint16(buf[:2], pongFrame|pongSize)
+			order.PutUint64(buf[header:], b.duplicates.Load())
+			buf[header+8] = 0
+			if mptcp {
+				buf[header+8] = 1
+			}
+			order.PutUint64(buf[header+9:], l.stats.drops.Swap(0))
+			order.PutUint64(buf[header+17:], gen)
+			order.PutUint64(buf[header+25:], l.received.Load())
+			if err := l.write(buf[:header+pongSize]); err != nil {
+				return err
+			}
+		case kind == pongFrame && n == pongSize && !b.server:
+			rtt := time.Since(started) - time.Duration(seq)
+			if rtt < 0 || rtt > 6*time.Second {
+				return errors.New("path probe timed out")
+			}
+			if _, err := b.feedback(id, l, order.Uint64(payload[17:]), order.Uint64(payload[25:])); err != nil {
+				return err
+			}
+			if lastRTT != 0 {
+				jitter = (jitter*3 + (lastRTT - rtt).Abs()) / 4
+			}
+			lastRTT = rtt
+			sample := quality.observe(time.Now(), rtt, jitter)
+			quality = sample
+			l.stats.quality.Store(&sample)
+			l.stats.jitter.Store(int64(jitter))
+			l.stats.rtt.Store(int64(rtt))
+			l.stats.mptcp.Store(payload[8] == 1)
+			l.stats.drops.Add(order.Uint64(payload[9:]))
+			if !l.stats.online.Swap(true) {
+				l.stats.connects.Add(1)
+			}
+			count := order.Uint64(payload[:8])
+			for current := b.remoteDuplicates.Load(); count > current; current = b.remoteDuplicates.Load() {
+				if b.remoteDuplicates.CompareAndSwap(current, count) {
+					break
+				}
+			}
+		case (kind == 0 || kind == dataStriped) && n >= 20:
+			if kind == dataStriped {
+				total := l.received.Add(uint64(n))
+				if total%receiptBytes < uint64(n) {
+					select {
+					case l.receipt <- struct{}{}:
+					default:
+					}
+				}
+			}
+			if err := b.deliver(id, l, seq, payload, kind == dataStriped); err != nil {
+				return err
+			}
+			continue
+		default:
+			return errors.New("invalid frame")
+		}
+		// Only a returning heartbeat proves two-way liveness on an asymmetric path.
+		l.conn.SetReadDeadline(time.Now().Add(6 * time.Second))
+	}
+}
+
+func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *health) error {
+	defer conn.NetConn().Close()
+	stop := context.AfterFunc(ctx, func() { conn.NetConn().Close() })
+	defer stop()
+	conn.SetDeadline(time.Now().Add(7 * time.Second))
+	if err := conn.HandshakeContext(ctx); err != nil {
+		return err
+	}
+	if conn.ConnectionState().NegotiatedProtocol != protocol {
+		return errors.New("incompatible protocol")
+	}
+	var hello [20]byte
+	var peer [16]byte
+	if b.server {
+		if _, err := io.ReadFull(conn, hello[:]); err != nil {
+			return err
+		}
+		copy(peer[:], hello[:16])
+		id = order.Uint32(hello[16:])
+		if id == 0 {
+			return errors.New("invalid interface")
+		}
+		if _, err := conn.Write(b.epoch[:]); err != nil {
+			return err
+		}
+	} else {
+		copy(hello[:], b.epoch[:])
+		order.PutUint32(hello[16:], id)
+		if _, err := conn.Write(hello[:]); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(conn, peer[:]); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l := &lane{conn: conn, stats: stats, queue: make(chan []byte, 512), receipt: make(chan struct{}, 1)}
+	b.attach(id, peer, l)
+	defer b.detach(id, l)
+	session, cancel := context.WithCancel(ctx)
+	defer cancel()
+	started := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		done <- b.writer(session, l, started)
+		conn.NetConn().Close()
+	}()
+	err := b.readFrames(id, l, started)
+	cancel()
+	conn.NetConn().Close()
+	writeErr := <-done
+	if writeErr != nil && !errors.Is(writeErr, context.Canceled) {
+		return fmt.Errorf("write: %w", writeErr)
+	}
+	return err
+}

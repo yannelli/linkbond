@@ -1,0 +1,24 @@
+table inet linkbond_server
+flush table inet linkbond_server
+table inet linkbond_server {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        iifname "eth0" meta nfproto ipv4 tcp dport 65461 accept
+        ip protocol icmp icmp type echo-request accept
+        meta l4proto ipv6-icmp accept
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        iifname "tunbond" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
+        iifname "tunbond" oifname "eth0" ip saddr 172.31.254.250 counter accept
+        iifname "eth0" oifname "tunbond" ip daddr 172.31.254.250 ct state established,related counter accept
+    }
+
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        iifname "tunbond" oifname "eth0" ip saddr 172.31.254.250 counter masquerade
+    }
+}

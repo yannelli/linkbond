@@ -1,0 +1,69 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+func command(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w: %.240s", name, err, out)
+	}
+	return out, nil
+}
+
+func openTunnel(server bool) (*os.File, error) {
+	fd, err := syscall.Open("/dev/net/tun", syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	var ifr struct {
+		Name  [16]byte
+		Flags uint16
+		Pad   [22]byte
+	}
+	copy(ifr.Name[:], tunnel)
+	ifr.Flags = syscall.IFF_TUN | syscall.IFF_NO_PI | 0x8000 // IFF_TUN_EXCL: never take over another interface.
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.TUNSETIFF, uintptr(unsafe.Pointer(&ifr)))
+	if errno != 0 {
+		syscall.Close(fd)
+		return nil, errno
+	}
+	f := os.NewFile(uintptr(fd), tunnel)
+	local, remote := clientIP, serverIP
+	if server {
+		local, remote = remote, local
+	}
+	if _, err = command("ip", "addr", "add", local, "peer", remote, "dev", tunnel); err == nil {
+		_, err = command("ip", "link", "set", "dev", tunnel, "mtu", fmt.Sprint(mtu), "up")
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func dialWAN(ctx context.Context, wan uplink, address string) (net.Conn, error) {
+	d := net.Dialer{Timeout: 6 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(wan.Source)}}
+	d.SetMultipathTCP(true)
+	d.Control = func(_, _ string, raw syscall.RawConn) error {
+		var sockErr error
+		if err := raw.Control(func(fd uintptr) {
+			sockErr = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, wan.Device)
+		}); err != nil {
+			return err
+		}
+		return sockErr
+	}
+	return d.DialContext(ctx, "tcp4", address)
+}

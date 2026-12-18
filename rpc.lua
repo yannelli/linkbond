@@ -1,0 +1,185 @@
+local uci = require 'uci'
+local json = require 'cjson'
+local M = {}
+local modes = { redundant = true, bonded = true, balanced = true }
+
+local function ipv4(address)
+    if type(address) ~= 'string' or #address > 15 or not address:match('^%d+%.%d+%.%d+%.%d+$') then return nil end
+    local value = 0
+    for part in address:gmatch('%d+') do
+        if tonumber(part) > 255 or (#part > 1 and part:sub(1, 1) == '0') then return nil end
+        value = value * 256 + tonumber(part)
+    end
+    return value
+end
+
+local function valid_client(c, client)
+    if client == '' then return true end
+    local ip = ipv4(client)
+    local lan = c:get('network', 'lan', 'ipaddr')
+    if type(lan) == 'table' then lan = lan[1] end
+    if not ip or type(lan) ~= 'string' then return false end
+    local address, prefix = lan:match('^([^/]+)/(%d%d?)$')
+    local router = ipv4(address or lan)
+    local mask = ipv4(c:get('network', 'lan', 'netmask'))
+    if prefix then
+        if tonumber(prefix) > 32 then return false end
+        mask = 2^32 - 2^(32 - tonumber(prefix))
+    end
+    if not router or ip == router or not mask or mask == 0 then return false end
+    local size = 2^32 - mask
+    local network = router - router % size
+    return 2^32 % size == 0 and ip > network and ip < network + size - 1
+end
+
+local function status(enabled)
+    local file = io.open('/var/run/linkbond.json', 'r')
+    if file then
+        local ok, s = pcall(json.decode, file:read('*a'))
+        file:close()
+        if ok and type(s) == 'table' and type(s.updated) == 'number' and math.abs(os.time() - s.updated) < 10 then
+            return s
+        end
+    end
+    if not enabled then return { state = 'off' } end
+    return { state = 'error', message = 'Waiting for a status update from the LinkBond service.' }
+end
+
+local function saved_profile(c)
+    return c:get('linkbond', 'main', 'profile') or 'vps'
+end
+
+local function present(name)
+    local f = io.open('/etc/linkbond/' .. name, 'r')
+    if not f then return false end
+    f:close()
+    return true
+end
+
+local function devices(c)
+    local list = {}
+    local f = io.open('/tmp/dhcp.leases', 'r')
+    if not f then return list end
+    for line in f:lines() do
+        local expires, ip, name = line:match('^(%d+)%s+%S+%s+(%S+)%s+(%S+)')
+        if ip and (expires == '0' or tonumber(expires) > os.time()) and valid_client(c, ip) then
+            list[#list + 1] = { ip = ip, name = name ~= '*' and name or '' }
+        end
+    end
+    f:close()
+    return list
+end
+
+function M.get_config()
+    local c = uci.cursor()
+    local enabled = c:get('linkbond', 'main', 'enabled') == '1'
+    local mode = c:get('linkbond', 'main', 'mode')
+    local server, peer = present('server'), present('peer.pem')
+    local key, cert = present('key.pem'), present('local.pem')
+    local incomplete = server ~= peer or key ~= cert or (server and not key)
+    return {
+        paired = server and peer and key and cert,
+        setupError = incomplete and 'Some pairing files are missing. Restore your LinkBond backup before continuing.' or '',
+        devices = devices(c),
+        enabled = enabled,
+        client = c:get('linkbond', 'main', 'client') or '',
+        mode = modes[mode] and mode or 'redundant',
+        profile = saved_profile(c),
+        status = status(enabled)
+    }
+end
+
+function M.pair(p)
+    if type(p) ~= 'table' or type(p.code) ~= 'string' or #p.code ~= 52
+        or not p.code:match('^LB1%-[A-Za-z0-9_-]+$') then
+        return { error = 'Paste the entire code from the server, starting with LB1-.' }
+    end
+    if p.label ~= nil and (type(p.label) ~= 'string' or #p.label > 32) then
+        return { error = 'Use a server name of up to 32 characters.' }
+    end
+    if uci.cursor():get('linkbond', 'main', 'enabled') == '1' then
+        return { error = 'Turn off LinkBond before pairing another server.' }
+    end
+    local proc = ngx.pipe.spawn({ '/usr/bin/linkbond', 'router-pair' }, { stdout_read_timeout = 17000 })
+    if not proc then return { error = 'Could not start pairing. Reload the page and try again.' } end
+    local request = json.encode({ code = p.code, label = p.label or '' }) .. '\n'
+    if not proc:write(request) then return { error = 'Could not send the code. Try again.' } end
+    local data = proc:stdout_read_all()
+    local ok = proc:wait()
+    local valid, result = pcall(json.decode, data)
+    if ok and valid and type(result) == 'table' then return result end
+    return { error = 'Could not confirm pairing. Reload this page and check the server.' }
+end
+
+function M.set_config(p)
+    if type(p) ~= 'table' or type(p.enabled) ~= 'boolean' or type(p.client) ~= 'string'
+        or (p.mode ~= nil and not modes[p.mode])
+        or (p.profile ~= nil and type(p.profile) ~= 'string') then
+        return { error = 'Check the LinkBond settings.' }
+    end
+    local c = uci.cursor()
+    local profile = p.profile
+    if not p.enabled and profile == saved_profile(c) then profile = nil end
+    if profile then
+        local servers = status(p.enabled).servers
+        if type(servers) ~= 'table' or type(servers[profile]) ~= 'string' then
+            return { error = 'Choose an available LinkBond server.' }
+        end
+    end
+    local previous = c:get('linkbond', 'main', 'client')
+    if (p.enabled or p.client ~= previous) and not valid_client(c, p.client) then
+        return { error = 'Enter a device IPv4 address on the main LAN.' }
+    end
+    if p.client == '' then
+        if previous and not c:delete('linkbond', 'main', 'client') then
+            return { error = 'Could not clear the client address.' }
+        end
+    elseif not c:set('linkbond', 'main', 'client', p.client) then
+        return { error = 'Could not save the client address.' }
+    end
+    if not c:set('linkbond', 'main', 'enabled', p.enabled and '1' or '0')
+        or (p.mode and not c:set('linkbond', 'main', 'mode', p.mode))
+        or (profile and not c:set('linkbond', 'main', 'profile', profile))
+        or not c:commit('linkbond') then
+        return { error = 'Could not save LinkBond settings.' }
+    end
+    return { ok = true }
+end
+
+local function active_status()
+    local config = M.get_config()
+    local s = config.status
+    local active = s.state == 'single' or s.state == 'redundant' or s.state == 'bonded'
+    local settled = config.mode == 'balanced' or config.mode == s.mode
+    if config.enabled and active and settled and config.profile == s.profile and ipv4(s.server) then
+        return s
+    end
+end
+
+function M.test()
+    local s = active_status()
+    if not s then
+        return { ok = false, message = 'Connect LinkBond before running the test.' }
+    end
+    local proc = ngx.pipe.spawn({ '/usr/bin/curl', '-4', '--interface', 'tunbond', '--max-time', '8',
+        '-fsS', 'https://ip.openmptcprouter.com' }, { stdout_read_timeout = 10000 })
+    if not proc then return { ok = false, message = 'Could not start the connection test.' } end
+    local data = proc:stdout_read_all()
+    local ok = proc:wait()
+    local current = active_status()
+    if not current or current.profile ~= s.profile or current.server ~= s.server or current.since ~= s.since then
+        return { ok = false, message = 'The connection changed. Run the test again.' }
+    end
+    local address = data and data:match('^%s*([%d.]+)%s*$')
+    if not ok or not ipv4(address) then return { ok = false, message = 'Could not verify the public IPv4 address.' } end
+    local first, second = s.server:match('^(%d+)%.(%d+)%.')
+    local lan = first == '10' or (first == '192' and second == '168')
+        or (first == '172' and tonumber(second) >= 16 and tonumber(second) <= 31)
+    if lan then
+        return { ok = true, message = 'The paired server reached the internet. Public IPv4: ' .. address .. '.' }
+    end
+    if address ~= s.server then return { ok = false, message = 'The public IPv4 address differs from the server address.' } end
+    return { ok = true, message = 'The public IPv4 address matches the server (' .. address .. ').' }
+end
+
+return M

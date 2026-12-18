@@ -1,0 +1,26 @@
+LinkBond
+========
+
+Start with a Linux server and one client. If you want your whole Wi-Fi
+network to use LinkBond, the router is your client.
+
+1. Open Terminal in this folder on a Mac or Linux computer. Type:
+
+       sh setup.sh
+
+   Choose 4 for a server you sign into over SSH or 1 if this computer
+   is the server. The server needs a reachable IPv4 address and incoming
+   TCP port 65461. Keep the setup window open when the code appears.
+
+2. Open a second terminal in this folder. Run sh setup.sh again.
+
+   For a GL.iNet Slate 7, choose 3. Enter the router address and admin
+   password when prompted. Open Applications > LinkBond in the router
+   admin panel, paste the server code and follow the three steps.
+
+   For Linux, run the installer on the client computer and choose 2.
+   Keep Balanced mode and paste the code when asked.
+
+3. Run Test connection on the router or sudo linkbond status on Linux.
+
+Full instructions: https://github.com/yannelli/linkbond#readme

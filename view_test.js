@@ -1,0 +1,130 @@
+const assert = require('node:assert/strict')
+const test = require('node:test')
+const view = require('./view.js')
+
+const code = 'LB1-' + 'a0_-'.repeat(12)
+const fresh = { enabled: false, client: '', mode: 'redundant', profile: 'vps', paired: false, status: { state: 'off' } }
+const off = { ...fresh, paired: true, status: { state: 'off', profile: 'vps', servers: { vps: 'My server' } } }
+
+function dashboard(t, config = fresh) {
+  const vm = {
+    ...view.data(), ...view.methods,
+    $refs: { label: { value: '', focus() {} }, code: { value: code, focus() {} } },
+    $nextTick: fn => fn(),
+    config, calls: [], reply: {},
+    request(method, params) {
+      if (method === 'get_config') return Promise.resolve(this.nextConfig || this.config)
+      this.calls.push({ method, params })
+      return Promise.resolve(this.reply)
+    },
+    text() {
+      return view.render.call(this, (tag, data, children) => {
+        if (tag === 'style') return ''
+        const content = children === undefined ? data : children
+        return Array.isArray(content) ? content.join(' ') : typeof content === 'string' ? content : ''
+      })
+    }
+  }
+  vm.refresh = () => {
+    clearTimeout(vm.timer)
+    return view.methods.refresh.call(vm)
+  }
+  t.after(() => vm.stopPolling())
+  return vm
+}
+
+test('only an explicit unpaired router starts setup', t => {
+  const vm = dashboard(t, null)
+  assert.match(vm.text(), /Loading/)
+  vm.unavailable = true
+  assert.match(vm.text(), /Retrying/)
+  vm.unavailable = false
+  vm.config = { ...fresh, setupError: 'Restore your backup.' }
+  assert.match(vm.text(), /Restore your backup/)
+  for (const paired of [undefined, true]) {
+    vm.config = { ...off, paired }
+    assert.match(vm.text(), /Disconnected/)
+    assert.doesNotMatch(vm.text(), /Pair server/)
+  }
+  vm.config = fresh
+  assert.match(vm.text(), /sudo sh setup.sh server/)
+})
+
+test('pair validates both fields, clears the code and keeps errors private', async t => {
+  const vm = dashboard(t)
+  for (const name of ['-invalid', 'x'.repeat(33), 'bad/name']) {
+    vm.$refs.label.value = name
+    await vm.pair()
+  }
+  vm.$refs.label.value = ''
+  vm.$refs.code.value = code + 'x'
+  await vm.pair()
+  assert.equal(vm.calls.length, 0)
+  vm.$refs.code.value = code
+  vm.reply = { error: 'Rejected ' + code }
+  await vm.pair()
+  assert.equal(vm.$refs.code.value, '')
+  assert.ok(!vm.text().includes(code))
+  assert.match(vm.text(), /Could not pair/)
+})
+
+test('first pair waits for the server list, then enables Balanced for the selected device', async t => {
+  const vm = dashboard(t, { ...fresh })
+  vm.reply = { ok: true, profile: 'vps' }
+  await vm.pair()
+  assert.deepEqual(vm.calls, [{ method: 'pair', params: { code, label: 'My server' } }])
+  assert.match(vm.text(), /Paired. Waiting/)
+  vm.config = { ...off, devices: [{ name: 'Laptop', ip: '192.0.2.20' }] }
+  await vm.refresh()
+  assert.match(vm.text(), /Turn on LinkBond/)
+  vm.edit({ single: true })
+  assert.match(vm.text(), /Laptop/)
+  vm.config.devices = {}
+  assert.match(vm.text(), /Device IPv4 address/)
+  await vm.submit('toggle', true, vm.draft)
+  assert.equal(vm.calls.length, 1)
+  vm.edit({ client: ' 192.0.2.20 ' })
+  await vm.submit('toggle', true, vm.draft)
+  assert.deepEqual(vm.calls[1], { method: 'set_config', params: { client: '192.0.2.20', enabled: true, mode: 'balanced', profile: 'vps' } })
+  assert.match(vm.text(), /Test connection/)
+})
+
+test('adding a uniquely named server while off keeps the saved selection', async t => {
+  const vm = dashboard(t, { ...off, enabled: true })
+  vm.adding = true
+  vm.$refs.label.value = 'Backup'
+  await vm.pair()
+  vm.config.enabled = false
+  for (const name of ['', 'MY SERVER']) {
+    vm.$refs.label.value = name
+    await vm.pair()
+  }
+  assert.equal(vm.calls.length, 0)
+  vm.$refs.label.value = 'Backup'
+  vm.reply = { ok: true, profile: 'backup' }
+  await vm.pair()
+  vm.config.status = { ...off.status, servers: { ...off.status.servers, backup: 'Backup' } }
+  await vm.refresh()
+  assert.deepEqual(vm.calls, [{ method: 'pair', params: { code, label: 'Backup' } }])
+  assert.equal(vm.config.profile, 'vps')
+  assert.equal(vm.draft, null)
+  assert.match(vm.text(), /Server added/)
+})
+
+test('a changed connection discards a pending test and old traffic samples', async t => {
+  const vm = dashboard(t, { ...off, enabled: true, status: { ...off.status, state: 'redundant', since: 10, updated: 12 } })
+  await vm.refresh()
+  assert.equal(vm.history.length, 1)
+  let finish
+  vm.reply = new Promise(resolve => { finish = resolve })
+  const pending = vm.submit('test', true, vm.config)
+  vm.nextConfig = { ...vm.config, status: { state: 'error', message: 'Check the server.' } }
+  await vm.refresh()
+  finish({ ok: true, message: 'Success' })
+  await pending
+  assert.equal(vm.result, '')
+  assert.equal(vm.history.length, 0)
+  assert.match(vm.text(), /Check the server/)
+  await vm.submit('toggle', false, vm.config)
+  assert.deepEqual(vm.calls[1], { method: 'set_config', params: { enabled: false, mode: 'redundant', client: '' } })
+})

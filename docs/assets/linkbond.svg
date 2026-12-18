@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="288" viewBox="0 0 1200 288" role="img" aria-labelledby="title desc">
+  <title id="title">LinkBond</title>
+  <desc id="desc">Two internet connections link a router to a Linux server.</desc>
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="12" cy="12" r="1.5" fill="#34435a"/></pattern>
+  </defs>
+  <rect width="1200" height="288" rx="24" fill="#0d1e33"/>
+  <rect x="718" y="18" width="460" height="252" rx="12" fill="url(#grid)"/>
+  <g fill="none" stroke-width="17" stroke-linecap="round">
+    <path d="M89 91h25a32 32 0 0 1 32 32v42a32 32 0 0 1-32 32H89a32 32 0 0 1-32-32v-42a32 32 0 0 1 32-32Z" stroke="#6ce2ca" transform="rotate(38 101 144)"/>
+    <path d="M143 91h25a32 32 0 0 1 32 32v42a32 32 0 0 1-32 32h-25a32 32 0 0 1-32-32v-42a32 32 0 0 1 32-32Z" stroke="#8ab6ff" transform="rotate(38 155 144)"/>
+  </g>
+  <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+    <text x="248" y="153" font-weight="700" font-size="88" letter-spacing="-3" fill="#f5faff">LinkBond</text>
+    <text x="253" y="204" font-size="29" fill="#c8d7ea">Multi-WAN for GL.iNet and Linux</text>
+  </g>
+  <g stroke-width="6" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M821 144c66 0 34-75 102-75h66c60 0 35 75 94 75" stroke="#6ce2ca"/>
+    <path d="M821 144c66 0 34 75 102 75h66c60 0 35-75 94-75" stroke="#8ab6ff"/>
+    <path d="M950 56l14 13-14 13m14 124-14 13 14 13" stroke="#f5faff"/>
+    <g stroke="#f5faff" fill="#0d1e33">
+      <path d="M770 130V98m63 32V98"/>
+      <rect x="754" y="126" width="95" height="42" rx="11"/>
+      <rect x="1064" y="99" width="80" height="90" rx="12"/>
+      <path d="M1064 144h80"/>
+    </g>
+    <path d="M773 147h1m13 0h1m13 0h1m280-26h1m0 46h1" stroke="#6ce2ca"/>
+  </g>
+</svg>
