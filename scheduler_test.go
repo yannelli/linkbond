@@ -75,6 +75,38 @@ func TestPathDelayAtMeasuredRate(t *testing.T) {
 	}
 }
 
+func TestHighDelayDownload(t *testing.T) {
+	now := time.Now()
+	b := newBond(nil, true)
+	for i, rtt := range []time.Duration{100 * time.Millisecond, 130 * time.Millisecond} {
+		l := &lane{stats: &health{}, queue: make(chan *packetFrame, 1), feedbackAt: now}
+		l.stats.rtt.Store(int64(rtt))
+		b.lanes[uint32(i)] = l
+	}
+	fast, slow := b.lanes[0], b.lanes[1]
+	fast.rate.perMS, slow.rate.perMS = 18000, 6000
+	if b.choosePath(now) != fast {
+		t.Fatal("idle download did not start on the lower delay path")
+	}
+	fast.assigned = 900000
+	if b.choosePath(now) != slow {
+		t.Fatal("second link idle until a full round trip was outstanding")
+	}
+	slow.assigned = 900000
+	if b.choosePath(now) != fast {
+		t.Fatal("did not return traffic to the lower delay path")
+	}
+	fast.assigned = 2200000
+	if b.choosePath(now) != fast {
+		t.Fatal("no room to increase delivery on a high bandwidth path")
+	}
+	fast.assigned = 2600000
+	slow.assigned = 1300000
+	if b.choosePath(now) != nil {
+		t.Fatal("high bandwidth paths admitted an unbounded backlog")
+	}
+}
+
 func TestUnequalPathBacklog(t *testing.T) {
 	now := time.Now()
 	b := newBond(nil, true)

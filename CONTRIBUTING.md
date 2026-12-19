@@ -2,7 +2,7 @@
 
 Run `sh check.sh` on Linux or macOS with Go 1.24 or newer, Python 3.10+, Node.js 20+ and Lua 5.1+ with `luac`. Use a host supported by the Go race detector. Go uses the standard library. The GL.iNet admin panel provides Vue 2, UCI and the authenticated RPC environment.
 
-The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.11.0 && shasum -a 256 -c SHA256SUMS)`.
+The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.12.0 && shasum -a 256 -c SHA256SUMS)`.
 
 ## Source layout
 
@@ -19,7 +19,7 @@ The script checks formatting, vets the host and Linux builds, runs race tests, r
 
 ## Go build profile
 
-Go automatically uses `default.pgo` for profile-guided optimization. Check the `-pgo` entry in `go version -m dist/linkbond-1.11.0/linkbond-linux-arm64`. To build a comparison binary, pass `-pgo=off` to `go build` with the same architecture and build flags.
+Go automatically uses `default.pgo` for profile-guided optimization. Check the `-pgo` entry in `go version -m dist/linkbond-1.12.0/linkbond-linux-arm64`. To build a comparison binary, pass `-pgo=off` to `go build` with the same architecture and build flags.
 
 The 1.7 profile combines client and server CPU samples from a Go 1.27.3 build of 1.6 on Debian 13 ARM64. To refresh it, instrument a disposable copy with `runtime/pprof` at startup and stop profiling on clean exit. Build with `-trimpath -pgo=off`. Run both ends with TUN, TLS and MPTCP over two 180 Mbps virtual WANs with 4 ms delay each way. Run two parallel TCP streams for 16 seconds in each direction in Bonded and five seconds each in Redundant. Merge the profiles with `go tool pprof -proto client.pprof server.pprof > default.pgo`. Inspect the profile for private paths and labels before adding it. Compare release binaries without instrumentation using the [performance checks](PERFORMANCE.md).
 
@@ -32,6 +32,14 @@ The 1.7 profile combines client and server CPU samples from a Go 1.27.3 build of
 5. Check [router VPN clients](docs/operations.md#router-vpn-clients) separately and together. Verify the peer sees the server’s exit, unrelated sockets stay on their normal routes, a lost WAN leaves the VPN online, and both fallback settings work when the server stops. Check native rules and WireGuard settings after disconnecting.
 6. Check [Auto SOCKS](docs/operations.md#auto-socks) on two virtual WANs. Verify the tunnel, ISP request and individual speed test reach the proxy. Refuse connections, check for direct packets and restore the proxy. Change gateways and check LAN scope and DNS with the app’s TCP redirect active.
 7. Publish only the artifacts named in the release checksum file, plus `SHA256SUMS`. Never include private configuration, real network screenshots, keys or live codes.
+
+## Transport checks in 1.12.0
+
+For the [150/50 Mbps comparison](PERFORMANCE.md#uneven-links-in-112), reset the TCP destination metrics in both disposable namespaces before each run. Use fresh tunnel sessions for the dashboard and iperf3 tests. Record which WAN carried each direct transfer. For tunnel traffic, check the source at the responder and the counters on both WANs. Measure download and upload separately because each sender chooses its own path.
+
+Both directions passed with a 1.4 or 1.11 peer in either role. With a 1.12 server and the previous 1.11 client on the simulated 150/50 Mbps pair at 40/70 ms, one six-second run delivered 125.46 Mbps down in Bonded and another delivered 128.79 Mbps down in Redundant. The router was offline, so the mixed-version checks used Linux clients.
+
+We backed up and upgraded two x86-64 servers. We checked the running executable against the release, verified the saved certificates and unit files, and checked that each live listener presented the expected TLS 1.3 certificate and rejected an unpaired connection. On each host, a second instance of the installed executable handled ICMP echo requests through an isolated TUN interface over two TLS connections in both modes.
 
 ## Auto SOCKS and bonding in 1.11.0
 

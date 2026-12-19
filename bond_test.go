@@ -100,6 +100,40 @@ func TestFilteredPacketDoesNotCreateSequenceGap(t *testing.T) {
 	}
 }
 
+func TestResponsiveCopyCannotPaceFastPath(t *testing.T) {
+	b, tun := makeEnd(t, false)
+	now := time.Now()
+	fast := &lane{queue: make(chan *packetFrame, 4), stats: &health{}, feedbackAt: now}
+	slow := &lane{queue: make(chan *packetFrame, 1), stats: &health{}, feedbackAt: now}
+	b.lanes[1], b.lanes[2] = fast, slow
+	packet := []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 172, 31, 254, 250, 1, 1, 1, 1}
+	for range 3 {
+		tun.in <- packet
+	}
+	deadline := time.After(queueWait / 2)
+	for range 3 {
+		select {
+		case frame := <-fast.queue:
+			frame.release()
+		case <-deadline:
+			t.Fatal("a responsive but full copy queue paced the fast link")
+		}
+	}
+	waitFor(t, func() bool { return slow.stats.drops.Load() == 2 })
+	b.mu.Lock()
+	delete(b.lanes, 1)
+	b.mu.Unlock()
+	tun.in <- packet
+	waitFor(t, func() bool { return b.tx.Load() == 4*uint64(len(packet)) })
+	(<-slow.queue).release()
+	select {
+	case frame := <-slow.queue:
+		frame.release()
+	case <-time.After(time.Second):
+		t.Fatal("skipped the only remaining copy")
+	}
+}
+
 func TestBusyAndStalledPaths(t *testing.T) {
 	b, tun := makeEnd(t, false)
 	fast := &lane{queue: make(chan *packetFrame, 2), stats: &health{}}

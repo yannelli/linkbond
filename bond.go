@@ -192,7 +192,7 @@ func (b *bond) sendPackets() error {
 			continue
 		}
 		order.PutUint16(frame.buf[:], uint16(n))
-		sent, responsive := false, false
+		sent := false
 		now := time.Now()
 		through := backup
 		if len(b.lanes) > 1 {
@@ -211,38 +211,48 @@ func (b *bond) sendPackets() error {
 					l.stalled = false
 				}
 			default:
-				if l.stalled {
-					frame.release()
-					l.stats.drops.Add(1)
-				} else {
-					busy = append(busy, l)
-					responsive = responsive || now.Sub(l.feedbackAt) <= 2*time.Second
-				}
+				busy = append(busy, l)
 			}
 		}
 		b.mu.Unlock()
-		// Keep pacing to responsive backups. Only cut the grace period when
-		// another copy is on its way and all full queues have lost feedback.
 		if len(busy) > 0 {
-			grace := queueWait
-			if sent && !responsive {
-				grace = copyWait
-			}
-			wait, cancel := context.WithTimeout(context.Background(), grace)
-			for _, l := range busy {
-				select {
-				case l.queue <- frame:
-				case <-wait.Done():
-					frame.release()
-					l.stalled = true
-					l.stats.drops.Add(1)
-				}
-			}
-			cancel()
+			sendBusyCopies(busy, frame, sent)
 			clear(busy)
 			busy = busy[:0]
 		}
 		frame.release()
+	}
+}
+
+// Waiting on every extra copy paces the tunnel to the slowest WAN, even
+// when its probes are healthy. Only the first copy needs the full timeout.
+func sendBusyCopies(busy []*lane, frame *packetFrame, sent bool) {
+	var wait context.Context
+	for _, l := range busy {
+		if sent && l.stalled {
+			frame.release()
+			l.stats.drops.Add(1)
+			continue
+		}
+		if wait == nil {
+			grace := queueWait
+			if sent {
+				grace = copyWait
+			}
+			var cancel context.CancelFunc
+			wait, cancel = context.WithTimeout(context.Background(), grace)
+			defer cancel()
+		}
+		l.stalled = true
+		select {
+		case l.queue <- frame:
+			if !sent {
+				sent, wait = true, nil
+			}
+		case <-wait.Done():
+			frame.release()
+			l.stats.drops.Add(1)
+		}
 	}
 }
 

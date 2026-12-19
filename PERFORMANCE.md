@@ -1,5 +1,52 @@
 # LinkBond performance checks
 
+## Uneven links in 1.12
+
+A 150 Mbps connection paired with a 50 Mbps connection can behave very differently in the two modes. In Redundant, 1.11 kept waiting for the slower link’s copy queue as long as its probes came back. In 1.12, once any link has accepted a packet, the others get one short wait when their queues fill. They keep taking copies whenever there is space. The tradeoff is fewer duplicate packets during a bulk transfer.
+
+In Bonded, 1.11 gave a path the same score whether it was idle or had a full round trip of data in flight. That could leave the second path idle. When the highest measured rate times the shortest round trip exceeds 256 KiB, 1.12 factors in partial use as well. A path that can deliver more than 256 KiB per round trip can have up to another half round trip of data outstanding, capped at 512 KiB of extra credit. The smaller limits in [1.11](#unequal-links-in-111) still apply to low-rate paths.
+
+### Test conditions
+
+We used the released 1.11 ARM64 binary and the 1.12 ARM64 build on Debian 13, Linux 6.12.111. Each peer ran in a separate network namespace with two Primary connections. We used `tc netem` on each end of both virtual links, with TSO, GSO and GRO off. Each trial started a new session with fresh TCP metrics. The hosts used CUBIC unless noted. These controlled tests cannot establish the cause or speed of a particular drive.
+
+The first WAN allowed 150 Mbps down and 20 Mbps up at 40 ms RTT. The second allowed 50 Mbps down and 15 Mbps up at 70 ms RTT. For the longer path we changed the delays to 100 and 130 ms and the first upload limit to 25 Mbps. Each result below is the median of three trials unless noted.
+
+### Four-stream HTTPS downloads
+
+We ran the dashboard’s `router-speed` command against an isolated HTTPS server, checked the source addresses and four connections per test, and measured the two links directly. The direct controls used the same speed test code. The two tunnel versions alternated order. Rates are Mbps.
+
+| RTTs | Direct WAN 1 | Direct WAN 2 | Mode | 1.11 | 1.12 |
+| --- | ---: | ---: | --- | ---: | ---: |
+| 40/70 ms | 136.56 | 45.06 | Redundant | 49.12 | 126.64 |
+| 40/70 ms | 136.56 | 45.06 | Bonded | 109.00 | 104.61 |
+| 100/130 ms | 113.22 | 39.25 | Bonded | 55.82 | 45.81 |
+
+Redundant no longer ran near the slower link’s rate in this test. The short Bonded measurements were slower in 1.12. At 100/130 ms the three downloads ranged from 28.50 to 70.25 Mbps in 1.11 and 45.46 to 62.81 Mbps in 1.12. These results do not show a consistent gain on high-delay paths.
+
+We also ran four consecutive Bonded downloads on one session per version and delay setting. At 40/70 ms, the first download measured 103.70 → 94.07 Mbps and the median of the next three measured 142.31 → 133.20 Mbps. At 100/130 ms, the first measured 87.07 → 50.07 Mbps and the next three had a median of 82.61 → 86.45 Mbps. Starting a fresh tunnel for each comparison can give different results from repeating a test on an established connection.
+
+### Throughput, CPU and recovery
+
+We ran four parallel iperf3 streams for six seconds in each measured direction. The table shows 1.11 → 1.12. CPU includes the two LinkBond processes per decimal GB of delivered payload. The loaded p95 uses tunnel pings every 100 ms. For the controls, the slower pair ran at 22/25 and 4/18 Mbps with 70/100 ms RTTs, and the equal pair at 120/120 Mbps each with 8 ms RTTs.
+
+| Links and mode | Direction | Mbps | CPU s/GB | Loaded p95 ms |
+| --- | --- | ---: | ---: | ---: |
+| 150/50, 40/70 ms, Bonded | Down | 143.11 → 151.85 | 10.71 → 9.62 | 101 → 120 |
+| | Up | 29.60 → 29.33 | 24.55 → 22.89 | 237 → 235 |
+| 150/50, 100/130 ms, Bonded | Down | 73.75 → 63.61 | 16.27 → 15.30 | 180 → 172 |
+| 150/50, 40/70 ms, Redundant | Down | 47.01 → 128.27 | 20.99 → 8.32 | 215 → 238 |
+| 22/4, Bonded | Down | 20.97 → 20.62 | 46.85 → 27.80 | 341 → 339 |
+| | Up | 34.13 → 33.76 | 24.43 → 18.88 | 237 → 236 |
+| 120/120, Bonded | Down | 209.52 → 209.54 | 10.39 → 10.05 | 41.9 → 41.9 |
+| | Up | 211.09 → 210.38 | 9.10 → 9.26 | 41.5 → 41.8 |
+
+On the longer path, the three Bonded runs in 1.12 ranged from 49.11 to 125.99 Mbps. The median number of server TUN transmit drops increased from 50 to 467. On the shorter path, a single test with 0.05% random loss on each virtual interface delivered 91.22 → 82.82 Mbps. Random losses differed between runs.
+
+We tested increasing the server TUN queue from 500 to 1,024 packets in the lab. The larger queue reduced median TUN drops on the long path to zero and raised the short HTTPS medians to 128.45 and 73.39 Mbps. On the 40/70 ms links, the six-second Bonded download fell to 140.83 Mbps and loaded p95 rose to 155 ms. The release keeps the system queue length.
+
+In a separate ten-second download we cut the faster WAN in both directions for 3.5 seconds. Every one-second interval delivered data, and the longest gap between ping replies fell from 404 to 355 ms. On two 35 Mbps links at 10 ms RTT, 1.12 completed a 40 MiB transfer in each direction through an 8.5-second outage. Both SHA-256 hashes matched and both links rejoined the same session.
+
 ## Unequal links in 1.11
 
 A slow path could delay packets already delivered on a faster one. Version 1.10 estimated at least 1,024 bytes per millisecond even after measuring a lower rate. Its minimum 128 KiB queue allowance represents about 260 ms of data at 4 Mbps. The receiver normally waits up to 150 ms without progress for missing packets.

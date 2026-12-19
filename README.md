@@ -23,11 +23,11 @@ For example, use hotel Wi-Fi and a phone’s cellular connection together. A sin
 | Linux client | The same Linux platforms with systemd, TUN and `iproute2`. Each connection needs a distinct IPv4 address and a default route. |
 | Linux processors | x86-64 (Intel/AMD), ARM64 and ARMv7. The installer picks the binary automatically. |
 
-In a [lab test with two unequal links](PERFORMANCE.md#unequal-links-in-111), median bonded download speed rose from 15.76 Mbps in 1.10 to 21.28 Mbps in 1.11. The faster link alone measured 20.53 Mbps. Results depend on link speeds, delay and the server. The dashboard previews use example data.
+See the [150/50 Mbps lab tests](PERFORMANCE.md#uneven-links-in-112) for a comparison of direct, Bonded and Redundant downloads. Link speed, delay, packet loss and the server all affect the result. The dashboard previews use example data.
 
 ## How do I set it up?
 
-On a Mac or Linux computer, [download `linkbond-1.11.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.11.0/linkbond-1.11.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
+On a Mac or Linux computer, [download `linkbond-1.12.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.12.0/linkbond-1.12.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
 
 ```sh
 sh setup.sh
@@ -93,7 +93,7 @@ Compare the **LinkBond** row with your fastest individual link. Your current mod
 | --- | --- |
 | **Balanced (Auto)** | Start here. It shares traffic for speed and sends extra copies when all paths stay poor. |
 | **Bonded (Max Speed)** | Downloads and uploads. A slow second connection may contribute little or even reduce speed. |
-| **Redundant** | Calls or remote sessions when reliability matters more than data usage. It tries to send each packet on each active link. |
+| **Redundant** | Calls or remote sessions when reliability matters more than data usage. It tries to send every packet on each active link. A busy link can skip copies so the faster one can keep sending. |
 
 On the router, open **Connection settings → General**, choose a mode and click **Apply**. **Apply** saves changes across all tabs and **Cancel** discards them.
 

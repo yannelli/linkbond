@@ -179,7 +179,13 @@ func (b *bond) choosePath(now time.Time) *lane {
 			rate = receiptBytes / 16
 		}
 		travel := uint64(rtt / time.Microsecond)
-		cost := max(travel, flight*1000/rate) - travel/2
+		load := flight * 1000 / rate
+		// A partially used path has room for more packets. Treating all
+		// loads below one RTT alike can leave a second WAN idle.
+		cost := max(travel, load) - travel/2
+		if load < travel && peak*uint64(fastest/time.Millisecond) > 256<<10 {
+			cost = (travel + load) / 4
+		}
 		if best == nil || cost < lowest {
 			best, lowest = l, cost
 		}
@@ -195,6 +201,12 @@ func (l *lane) hasCredit(rtt, lead time.Duration, fastest, limited bool) bool {
 		limit = max(2*receiptBytes, l.rate.perMS*ms+receiptBytes)
 	} else if fastest && l.acked < 4*receiptBytes {
 		limit = max(limit, 256<<10)
+	}
+	// Leave room to grow on paths where a single receipt is a small
+	// fraction of a full round trip of data.
+	flight := l.rate.perMS * uint64(rtt/time.Millisecond)
+	if flight > 256<<10 {
+		limit = max(limit, flight+min(flight/2, 512<<10))
 	}
 	return l.assigned-l.acked < limit
 }

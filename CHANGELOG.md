@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.12.0
+
+- Start sharing large transfers sooner when the faster link has room for more data in flight. See the [150/50 Mbps tests](PERFORMANCE.md#uneven-links-in-112).
+- In Redundant mode, stop waiting repeatedly for a slower link after another link accepts the packet. A busy link may skip more copies. Balanced uses these changes when it switches between modes.
+- Upgrade the server for downloads and the router or Linux client for uploads.
+
 ## 1.11.0
 
 - Limit the backlog on slow uplinks so they hold up fewer packets from a faster link. Upgrade the server for downloads and the client for uploads. See the [performance comparison](PERFORMANCE.md#unequal-links-in-111).
