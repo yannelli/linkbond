@@ -22,6 +22,7 @@ type uplink struct {
 	Device  string `json:"dev"`
 	Source  string `json:"prefsrc"`
 	Gateway string `json:"gateway"`
+	Proxy   string `json:"-"`
 	Index   int
 }
 
@@ -59,6 +60,7 @@ type pathReport struct {
 	Standby           bool    `json:"standby"`
 	Online            bool    `json:"online"`
 	MPTCP             bool    `json:"mptcp"`
+	AutoSocks         bool    `json:"autoSocks,omitempty"`
 	RTT               float64 `json:"rtt"`
 	Jitter            float64 `json:"jitter"`
 	MOS               float64 `json:"mos"`
@@ -100,6 +102,7 @@ type settings struct {
 	profile    string
 	priorities map[string]string
 	vpn        routerVPN
+	socks      autoSocks
 }
 
 func readSettings(host bool) (settings, error) {
@@ -141,6 +144,14 @@ func readSettings(host bool) (settings, error) {
 				return s, errors.New("choose a valid router VPN fallback")
 			}
 			s.vpn.block = v == "block"
+		case "linkbond.main.socks_links":
+			s.socks.links = make(map[string]bool)
+			for _, name := range strings.Fields(v) {
+				if !linkName.MatchString(name) {
+					return s, errors.New("check the Auto SOCKS link names")
+				}
+				s.socks.links[name] = true
+			}
 		case "linkbond.main.priorities":
 			s.priorities, err = parsePriorities(v)
 			if err != nil {
@@ -148,16 +159,16 @@ func readSettings(host bool) (settings, error) {
 			}
 		}
 	}
-	return s, nil
+	if s.enabled {
+		err = s.socks.read()
+	}
+	return s, err
 }
 
 func (s settings) discover(w *routerWatch) ([]uplink, string, error) {
 	if s.host {
 		links, err := discoverHost()
 		return links, "", err
-	}
-	if auto, err := command("uci", "-q", "get", "autosocks.main.enabled"); err == nil && strings.TrimSpace(string(auto)) == "1" {
-		return nil, "Turn off Auto SOCKS to resume LinkBond.", nil
 	}
 	interfaces, err := net.Interfaces()
 	if err != nil {
@@ -187,6 +198,10 @@ func (s settings) discover(w *routerWatch) ([]uplink, string, error) {
 	if err = json.Unmarshal(raw, &entries); err != nil {
 		return nil, "", err
 	}
+	proxyRoute, err := s.socks.route(s.vpn.tailscale)
+	if err != nil {
+		return nil, "", err
+	}
 	var links []uplink
 	for _, wan := range entries {
 		wan.Name = w.wanNames[wan.Device]
@@ -214,6 +229,7 @@ func (s settings) discover(w *routerWatch) ([]uplink, string, error) {
 				continue
 			}
 		}
+		wan.Proxy = s.socks.endpoint(wan, proxyRoute)
 		delete(active, wan.Device)
 		links = append(links, wan)
 	}
@@ -225,6 +241,7 @@ type path struct {
 	stats  health
 	isp    ispCache
 	last   sample
+	ctx    context.Context
 	cancel context.CancelFunc
 }
 
@@ -255,7 +272,7 @@ func (p *path) snapshot() pathReport {
 	}
 	return pathReport{
 		totals: p.last.measure(&s.counters), Name: p.Name, Device: p.Device,
-		Online: s.online.Load(), MPTCP: s.mptcp.Load(),
+		Online: s.online.Load(), MPTCP: p.Proxy == "" && s.mptcp.Load(), AutoSocks: p.Proxy != "",
 		RTT: float64(s.rtt.Load()) / 1e6, Jitter: float64(s.jitter.Load()) / 1e6,
 		Drops: s.drops.Load(), Reconnects: connections, Error: msg,
 	}
@@ -295,13 +312,15 @@ func (s *session) close() {
 func (s *session) reconcile(ctx context.Context, links []uplink, desired settings, config *tls.Config, server string) error {
 	priorities := desired.priorities
 	pending := make(map[string]uplink)
-	allowed := make([]uplink, 0, len(links))
+	direct := make([]uplink, 0, len(links))
 	for _, wan := range links {
 		if priorities[wan.Name] == "never" {
 			continue
 		}
 		pending[wan.Device] = wan
-		allowed = append(allowed, wan)
+		if wan.Proxy == "" {
+			direct = append(direct, wan)
+		}
 	}
 	for device, p := range s.paths {
 		if p.uplink != pending[device] {
@@ -309,16 +328,16 @@ func (s *session) reconcile(ctx context.Context, links []uplink, desired setting
 			delete(s.paths, device)
 		}
 	}
-	if err := syncPins(server, allowed, desired.vpn.selected()); err != nil {
+	if err := syncPins(server, direct, desired.vpn.selected()); err != nil {
 		return err
 	}
 	s.b.mu.Lock()
 	defer s.b.mu.Unlock()
-	for _, wan := range allowed {
+	for _, wan := range pending {
 		p := s.paths[wan.Device]
 		if p == nil {
 			pc, cancel := context.WithCancel(ctx)
-			p = &path{uplink: wan, cancel: cancel}
+			p = &path{uplink: wan, ctx: pc, cancel: cancel}
 			s.paths[wan.Device] = p
 			go p.connect(pc, s.b, server, config)
 		}
@@ -342,6 +361,9 @@ func (s settings) route(server string, up bool) error {
 		args := []string{"up", s.client}
 		if s.vpn.tailscale {
 			args = append(args, "tailscale")
+		}
+		if s.socks.enabled && s.socks.mode == "tcp" {
+			args = append(args, "autosocks")
 		}
 		_, err := command(routes, args...)
 		return err
@@ -383,7 +405,7 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 		snapshot.Priority = priorityFor(desired.priorities, p.Name)
 		snapshot.EffectivePriority = effectivePriority(p.Name, snapshot.Priority)
 		if snapshot.Online {
-			snapshot.ISP = p.isp.current(ctx, p.uplink, now)
+			snapshot.ISP = p.isp.current(p.ctx, p.uplink, now)
 			group := &quality
 			if p.stats.tier > through && snapshot.TxRate == 0 && snapshot.RxRate == 0 {
 				snapshot.Standby = true

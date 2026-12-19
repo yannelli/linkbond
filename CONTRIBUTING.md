@@ -2,7 +2,7 @@
 
 Run `sh check.sh` on Linux or macOS with Go 1.24 or newer, Python 3.10+, Node.js 20+ and Lua 5.1+ with `luac`. Use a host supported by the Go race detector. Go uses the standard library. The GL.iNet admin panel provides Vue 2, UCI and the authenticated RPC environment.
 
-The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.10.0 && shasum -a 256 -c SHA256SUMS)`.
+The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.11.0 && shasum -a 256 -c SHA256SUMS)`.
 
 ## Source layout
 
@@ -12,13 +12,14 @@ The script checks formatting, vets the host and Linux builds, runs race tests, r
 | `pair.go`, `enroll.go`, `identity.go`, `servers.go` | Invitation, TLS identity and profiles |
 | `view.js`, `rpc.lua`, `router_pair_linux.go`, `speed_linux.go` | Router dashboard, authenticated setup and per-interface speed tests |
 | `main_linux.go`, `router_linux.go`, `router_watch_linux.go`, `isp_linux.go`, `priorities_linux.go`, `tun_linux.go` | Service lifecycle, shared client loop, router notifications, ISP names, priority settings and TUN |
+| `autosocks_linux.go`, `socks_linux.go` | Router proxy selection and SOCKS5 connections |
 | `host_linux.go`, `pins_linux.go`, `vpn_linux.go`, `routes.sh`, `server-network.sh` | Linux client policy, WAN pins, router VPN and LAN routing, Linux server networking |
 | `bond.go`, `frame.go`, `scheduler.go`, `repair.go`, `reorder.go`, `quality.go` | Transport, packet buffers, recovery and automatic mode decisions |
 | `build.py`, `linkbond*.service`, `linkbond.init`, `linkbond.config` | Linux artifacts, router package, services and defaults |
 
 ## Go build profile
 
-Go automatically uses `default.pgo` for profile-guided optimization. Check the `-pgo` entry in `go version -m dist/linkbond-1.10.0/linkbond-linux-arm64`. To build a comparison binary, pass `-pgo=off` to `go build` with the same architecture and build flags.
+Go automatically uses `default.pgo` for profile-guided optimization. Check the `-pgo` entry in `go version -m dist/linkbond-1.11.0/linkbond-linux-arm64`. To build a comparison binary, pass `-pgo=off` to `go build` with the same architecture and build flags.
 
 The 1.7 profile combines client and server CPU samples from a Go 1.27.3 build of 1.6 on Debian 13 ARM64. To refresh it, instrument a disposable copy with `runtime/pprof` at startup and stop profiling on clean exit. Build with `-trimpath -pgo=off`. Run both ends with TUN, TLS and MPTCP over two 180 Mbps virtual WANs with 4 ms delay each way. Run two parallel TCP streams for 16 seconds in each direction in Bonded and five seconds each in Redundant. Merge the profiles with `go tool pprof -proto client.pprof server.pprof > default.pgo`. Inspect the profile for private paths and labels before adding it. Compare release binaries without instrumentation using the [performance checks](PERFORMANCE.md).
 
@@ -29,7 +30,20 @@ The 1.7 profile combines client and server CPU samples from a Go 1.27.3 build of
 3. On a test Slate 7, install through SSH with a separate management connection. Check the wizard, DHCP device list, manual address, mode change, second server and connection test. Compare configuration and pairing files before and after an upgrade. Inspect the responsive dashboard and keyboard controls.
 4. On two virtual links, check Primary and Backup in both directions. Disconnect the primary link during a download, verify the checksum and restore the link. Check Secondary under load and confirm Never removes the link’s tunnel and routing rule. Test a 1.4 peer in both roles.
 5. Check [router VPN clients](docs/operations.md#router-vpn-clients) separately and together. Verify the peer sees the server’s exit, unrelated sockets stay on their normal routes, a lost WAN leaves the VPN online, and both fallback settings work when the server stops. Check native rules and WireGuard settings after disconnecting.
-6. Publish only the artifacts named in the release checksum file, plus `SHA256SUMS`. Never include private configuration, real network screenshots, keys or live codes.
+6. Check [Auto SOCKS](docs/operations.md#auto-socks) on two virtual WANs. Verify the tunnel, ISP request and individual speed test reach the proxy. Refuse connections, check for direct packets and restore the proxy. Change gateways and check LAN scope and DNS with the app’s TCP redirect active.
+7. Publish only the artifacts named in the release checksum file, plus `SHA256SUMS`. Never include private configuration, real network screenshots, keys or live codes.
+
+## Auto SOCKS and bonding in 1.11.0
+
+See [the transport measurements](PERFORMANCE.md#unequal-links-in-111) for download, upload, loaded delay and CPU comparisons. We tested the router code in Debian 13 ARM64 network namespaces with simulated UCI and Multi-WAN status, a SOCKS5 server on each gateway and a 1.10.0 peer. We checked the proxy’s requests and source addresses, the WAN interfaces’ packet counters and the tunnel’s return traffic.
+
+One WAN connected directly with MPTCP while the other used SOCKS5. The proxy handled the tunnel, ISP request and four concurrent HTTPS connections for each speed measurement. A refused request left the other link online. The required WAN sent no direct packets to the test destinations during refusal, recovery, a gateway change or a switch to a fixed address. The tunnel also worked with only the proxy path available.
+
+We checked automatic selection with different defaults for marked and unmarked traffic. A simulated Auto SOCKS TCP redirect handled port 53 and a second LAN client outside LinkBond’s scope. The selected client reached the test server through the bond. Both clients used the tunnel after switching to the whole LAN. Shutdown removed LinkBond policy and left the other rules in place.
+
+We upgraded two x86-64 servers and the Slate 7 from 1.10.0. The old router client reconnected to the upgraded server. After the router upgrade we verified the active server’s public exit, the other server’s TLS 1.3 handshake with `linkbond/4`, the saved settings and both pairings. We checked keyboard and touch controls and layouts at 320, 390, 820 and 1366 px.
+
+Only USB tethering was connected for the live tests. Three dashboard runs gave median download/upload speeds of 32.8/19.2 Mbps directly and 25.8/18.3 Mbps through the VPS. LinkBond reported no reconnects or skipped copies. The phone refused its saved proxy port in an isolated check of the installed speed command. The working proxy and two-link comparisons were lab tests.
 
 ## Parallel speed tests in 1.10.0
 

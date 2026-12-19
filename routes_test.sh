@@ -57,6 +57,7 @@ reject up 192.168.8.1
 reject up 8.8.8.8
 reject down extra
 reject up '' unwanted
+reject up '' autosocks extra
 (rules_dump='32080: from all lookup 254'; reject up)
 (rules_dump='100: from all lookup 32080'; reject up)
 (routes_dump='default dev eth1 proto static'; reject up)
@@ -97,6 +98,23 @@ allow='iifname "br-lan" oifname "tunbond" meta nfproto ipv4 accept comment "link
     policy up ''
     grep -Fxq 'delete table ip linkbond' "$log"
     if grep -q 'linkbond-ts' "$log"; then exit 1; fi
+)
+
+(
+    fw_dump="$allow # handle 42"
+    policy up '' autosocks
+    grep -Fq 'type nat hook prerouting priority -102;' "$log"
+    grep -Fq 'iifname "br-lan" tcp dport != 53 ip daddr != {' "$log"
+    grep -q '192.168.0.0/16.*fib daddr type unicast dnat to ip daddr' "$log"
+    app_dump=$(awk 'sub(/^add rule ip linkbond [^ ]+ /, "")' "$log")
+    policy up '' autosocks
+    [ ! -s "$log" ]
+    policy up 192.168.8.222 tailscale autosocks
+    grep -Fq 'iifname "br-lan" ip saddr 192.168.8.222 tcp dport != 53 ip daddr != {' "$log"
+    grep -Fq 'linkbond-ts' "$log"
+    policy up ''
+    grep -Fxq 'delete table ip linkbond' "$log"
+    if grep -q 'linkbond-prefer' "$log"; then exit 1; fi
 )
 
 # A fw4 reload loses just the acceptance rule.

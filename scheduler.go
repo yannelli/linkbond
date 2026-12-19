@@ -133,7 +133,7 @@ func (b *bond) trafficTier(now time.Time) linkTier {
 func (b *bond) choosePath(now time.Time) *lane {
 	if len(b.lanes) == 1 {
 		for _, l := range b.lanes {
-			if len(l.queue) == cap(l.queue) || !l.available(now) || !l.hasCredit(l.delay(), 0, !now.Before(l.resumeAt)) {
+			if len(l.queue) == cap(l.queue) || !l.available(now) || !l.hasCredit(l.delay(), 0, !now.Before(l.resumeAt), false) {
 				return nil
 			}
 			return l
@@ -141,6 +141,7 @@ func (b *bond) choosePath(now time.Time) *lane {
 	}
 	var best *lane
 	var lowest uint64
+	var peak uint64
 	var slowest time.Duration
 	var ready bool
 	fastest := 6 * time.Second
@@ -148,6 +149,7 @@ func (b *bond) choosePath(now time.Time) *lane {
 	for _, l := range b.lanes {
 		if l.stats.tier <= through && !now.Before(l.resumeAt) && l.available(now) {
 			ready = true
+			peak = max(peak, l.rate.perMS)
 			rtt := l.delay()
 			fastest, slowest = min(fastest, rtt), max(slowest, rtt)
 		}
@@ -160,20 +162,24 @@ func (b *bond) choosePath(now time.Time) *lane {
 		if ready && (now.Before(l.resumeAt) || rtt-fastest > reorderWait) {
 			continue
 		}
-		lead := min(32*time.Millisecond, max(0, slowest-rtt)/2)
-		if !l.hasCredit(rtt, lead, rtt == fastest) {
+		lead := min(reorderWait, max(0, slowest-rtt)) / 2
+		rate := l.rate.perMS
+		limited := rtt-fastest > progressInterval || (rate > 0 && 2*rate < peak)
+		if !l.hasCredit(rtt, lead, rtt == fastest, limited) {
 			continue
 		}
 		flight := l.assigned - l.acked
-		rate := l.rate.perMS
 		if rate == 0 {
 			rate = b.rate.perMS
 		}
 		if rate == 0 && l.baseRTT > 0 {
 			rate = receiptBytes / 2
 		}
+		if rate == 0 {
+			rate = receiptBytes / 16
+		}
 		travel := uint64(rtt / time.Microsecond)
-		cost := max(travel, flight*1000/max(rate, receiptBytes/16)) - travel/2
+		cost := max(travel, flight*1000/rate) - travel/2
 		if best == nil || cost < lowest {
 			best, lowest = l, cost
 		}
@@ -181,10 +187,13 @@ func (b *bond) choosePath(now time.Time) *lane {
 	return best
 }
 
-func (l *lane) hasCredit(rtt, lead time.Duration, fastest bool) bool {
+func (l *lane) hasCredit(rtt, lead time.Duration, fastest, limited bool) bool {
 	ms := uint64(rtt/time.Millisecond + lead/time.Millisecond)
 	limit := max(128<<10, max(l.rate.perMS, 1024)*(ms+8)+2*receiptBytes)
-	if fastest && l.acked < 4*receiptBytes {
+	if limited {
+		// A fixed queue floor on a slow path can hold up the faster path for several RTTs.
+		limit = max(2*receiptBytes, l.rate.perMS*ms+receiptBytes)
+	} else if fastest && l.acked < 4*receiptBytes {
 		limit = max(limit, 256<<10)
 	}
 	return l.assigned-l.acked < limit

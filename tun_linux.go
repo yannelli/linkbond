@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"syscall"
@@ -54,8 +55,8 @@ func openTunnel(server bool) (*os.File, error) {
 }
 
 func dialWAN(ctx context.Context, wan uplink, address string, multipath bool) (net.Conn, error) {
-	d := net.Dialer{Timeout: 6 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(wan.Source)}}
-	d.SetMultipathTCP(multipath)
+	source, _ := netip.ParseAddr(wan.Source)
+	d := net.Dialer{Timeout: 6 * time.Second, LocalAddr: &net.TCPAddr{IP: source.AsSlice()}}
 	d.Control = func(_, _ string, raw syscall.RawConn) error {
 		var sockErr error
 		if err := raw.Control(func(fd uintptr) {
@@ -65,5 +66,16 @@ func dialWAN(ctx context.Context, wan uplink, address string, multipath bool) (n
 		}
 		return sockErr
 	}
+	if wan.Proxy != "" {
+		proxy, err := netip.ParseAddrPort(wan.Proxy)
+		if err != nil || !validEndpoint(proxy.Addr()) || proxy.Port() == 0 || proxy.Addr() == source {
+			return nil, fmt.Errorf("invalid Auto SOCKS proxy address")
+		}
+		if wan.Device == "" || !validEndpoint(source) {
+			return nil, fmt.Errorf("Auto SOCKS needs a WAN device and IPv4 source")
+		}
+		return dialSOCKS(ctx, &d, proxy, address)
+	}
+	d.SetMultipathTCP(multipath)
 	return d.DialContext(ctx, "tcp4", address)
 }

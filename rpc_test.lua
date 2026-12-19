@@ -2,7 +2,12 @@
 local enabled, paired = '0', false
 local values = { mode = 'balanced', profile = 'vps' }
 local cursor, writes = {}, 0
+local socks_port
 function cursor:get(config, section, option)
+    if config == 'autosocks' then
+        assert(section == 'main' and option == 'port')
+        return socks_port
+    end
     if config == 'network' then
         if option == 'proto' then return ({wan = 'dhcp', secondwan = 'dhcp'})[section] end
         return ({ipaddr = '192.0.2.1', netmask = '255.255.255.0'})[option]
@@ -71,6 +76,7 @@ local rpc = dofile('rpc.lua')
 local cfg = rpc.get_config()
 assert(not cfg.paired and #cfg.devices == 1 and cfg.devices[1].name == 'Work')
 assert(not next(cfg.priorities) and table.concat(cfg.links, ' ') == 'wan secondwan')
+assert(cfg.hasAutoSocks == false and not next(cfg.socksLinks))
 assert(cfg.tailscale == false and cfg.wireguard == false and cfg.vpnFallback == 'wan')
 for _, invalid in ipairs({{tailscale = '1'}, {wireguard = 0}, {tailscale = true, wireguard = {}},
         {vpnFallback = false}, {tailscale = true, wireguard = true, vpnFallback = 'allow'}}) do
@@ -90,6 +96,29 @@ for _, invalid in ipairs({false, 'wan:never', {'never'}, {wan = false}, {wan = '
         {['bad name'] = 'auto'}, {[string.rep('x', 33)] = 'primary'}, many}) do
     assert(save(invalid).error and writes == 0)
 end
+local function save_socks(links)
+    return rpc.set_config({enabled = false, client = '192.0.2.10', priorities = {wan = 'backup'}, socksLinks = links})
+end
+local too_many = {}
+for i = 1, 33 do too_many['wan' .. i] = true end
+for _, invalid in ipairs({false, 'wan', {'wan'}, {wan = false}, {wan = 1}, {wan = 'true'}, {['-bad'] = true},
+        {['bad name'] = true}, {[string.rep('x', 33)] = true}, too_many}) do
+    assert(save_socks(invalid).error and writes == 0)
+end
+socks_port = '1080'
+assert(rpc.get_config().hasAutoSocks == true)
+too_many.wan33 = nil
+assert(save_socks(too_many).ok)
+local required = save_socks({wan = true, ['usb.0-b'] = true, modem_1 = true})
+assert(required.ok and required.socksLinks.wan and values.socks_links == 'modem_1 usb.0-b wan')
+assert(values.priorities == 'wan:backup' and values.client == '192.0.2.10')
+socks_port = nil
+local omitted = save(nil)
+assert(omitted.ok and omitted.socksLinks == nil)
+cfg = rpc.get_config()
+assert(not cfg.hasAutoSocks and cfg.socksLinks['usb.0-b'] and cfg.socksLinks.modem_1 and cfg.socksLinks.wan)
+local reset = save_socks({})
+assert(reset.ok and not next(reset.socksLinks) and values.socks_links == nil and save_socks({}).ok)
 many.wan33 = nil
 assert(save(many).ok)
 assert(save({wan = 'primary', secondwan = 'secondary', modem_1 = 'auto', ['usb.0-b'] = 'never', lost = 'backup'}).ok)
@@ -155,6 +184,11 @@ during_test = function() status.paths[2].standby = false end
 assert(speed('tunbond', 'download').ok)
 during_test = function() status.paths[1].reconnects = 1 end
 assert(speed('eth0', 'download').stop)
+during_test = function() status.paths[1].autoSocks = true end
+assert(speed('eth0', 'download').stop)
+assert(speed('eth0', 'download').ok)
+during_test = function() status.paths[1].autoSocks = false end
+assert(speed('tunbond', 'upload').stop)
 during_test = function() status.state = 'off' end
 assert(speed('tunbond', 'download').stop)
-print('Router pairing, lease filtering, priorities, VPN settings, connection and speed tests passed.')
+print('Router pairing, lease filtering, priorities, Auto SOCKS, VPN settings, connection and speed tests passed.')

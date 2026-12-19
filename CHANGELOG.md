@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.11.0
+
+- Limit the backlog on slow uplinks so they hold up fewer packets from a faster link. Upgrade the server for downloads and the client for uploads. See the [performance comparison](PERFORMANCE.md#unequal-links-in-111).
+- Follow [Auto SOCKS](docs/operations.md#auto-socks) on its selected Slate 7 uplink or require it per link under **Link priorities**. The tunnel, ISP lookup and individual speed test use that proxy. LinkBond retries a failed proxy without connecting directly on that WAN.
+
 ## 1.10.0
 
 - Run four simultaneous HTTPS transfers for each [speed measurement](docs/operations.md#speed-test). Increase file sizes up to 50 MB per request and allow up to 1 GB per direction for connections up to 2.5 Gbps.

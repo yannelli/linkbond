@@ -19,16 +19,37 @@ local function saved_priorities(c)
     return result
 end
 
-local function encode_priorities(values)
+local function saved_socks_links(c)
+    local result = {}
+    local saved = c:get('linkbond', 'main', 'socks_links')
+    if type(saved) ~= 'string' then return result end
+    for name in saved:gmatch('%S+') do
+        if valid_link(name) then result[name] = true end
+    end
+    return result
+end
+
+local function encode_links(values, choices)
     if type(values) ~= 'table' then return nil end
     local names = {}
-    for name, priority in pairs(values) do
-        if #names >= 32 or not valid_link(name) or not priorities[priority] then return nil end
+    for name, value in pairs(values) do
+        if #names >= 32 or not valid_link(name) then return nil end
+        if choices then
+            if not choices[value] then return nil end
+        elseif value ~= true then return nil end
         names[#names + 1] = name
     end
     table.sort(names)
-    for i, name in ipairs(names) do names[i] = name .. ':' .. values[name] end
+    if choices then
+        for i, name in ipairs(names) do names[i] = name .. ':' .. values[name] end
+    end
     return table.concat(names, ' ')
+end
+
+local function save_links(c, option, encoded)
+    if not encoded then return true end
+    if encoded ~= '' then return c:set('linkbond', 'main', option, encoded) end
+    return not c:get('linkbond', 'main', option) or c:delete('linkbond', 'main', option)
 end
 
 local function links(c)
@@ -124,6 +145,7 @@ function M.get_config()
     local c = uci.cursor()
     local enabled = c:get('linkbond', 'main', 'enabled') == '1'
     local mode = c:get('linkbond', 'main', 'mode')
+    local socks_port = c:get('autosocks', 'main', 'port')
     local server, peer = present('server'), present('peer.pem')
     local key, cert = present('key.pem'), present('local.pem')
     local incomplete = server ~= peer or key ~= cert or (server and not key)
@@ -133,6 +155,8 @@ function M.get_config()
         devices = devices(c),
         links = links(c),
         priorities = saved_priorities(c),
+        hasAutoSocks = type(socks_port) == 'string',
+        socksLinks = saved_socks_links(c),
         enabled = enabled,
         tailscale = c:get('linkbond', 'main', 'tailscale') == '1',
         wireguard = c:get('linkbond', 'main', 'wireguard') == '1',
@@ -177,10 +201,14 @@ function M.set_config(p)
         or (p.vpnFallback ~= nil and p.vpnFallback ~= 'wan' and p.vpnFallback ~= 'block') then
         return { error = 'Check the VPN routing settings.' }
     end
-    local encoded
+    local encoded, socks
     if p.priorities ~= nil then
-        encoded = encode_priorities(p.priorities)
+        encoded = encode_links(p.priorities, priorities)
         if not encoded then return { error = 'Choose valid priorities for up to 32 links.' } end
+    end
+    if p.socksLinks ~= nil then
+        socks = encode_links(p.socksLinks)
+        if not socks then return { error = 'Choose up to 32 valid links for Auto SOCKS.' } end
     end
     local c = uci.cursor()
     local profile = p.profile
@@ -202,12 +230,11 @@ function M.set_config(p)
     elseif not c:set('linkbond', 'main', 'client', p.client) then
         return { error = 'Could not save the client address.' }
     end
-    if encoded == '' then
-        if c:get('linkbond', 'main', 'priorities') and not c:delete('linkbond', 'main', 'priorities') then
-            return { error = 'Could not reset link priorities.' }
-        end
-    elseif encoded and not c:set('linkbond', 'main', 'priorities', encoded) then
+    if not save_links(c, 'priorities', encoded) then
         return { error = 'Could not save link priorities.' }
+    end
+    if not save_links(c, 'socks_links', socks) then
+        return { error = 'Could not save Auto SOCKS links.' }
     end
     if not c:set('linkbond', 'main', 'enabled', p.enabled and '1' or '0')
         or (p.mode and not c:set('linkbond', 'main', 'mode', p.mode))
@@ -218,7 +245,7 @@ function M.set_config(p)
         or not c:commit('linkbond') then
         return { error = 'Could not save LinkBond settings.' }
     end
-    return { ok = true, tailscale = p.tailscale, wireguard = p.wireguard, vpnFallback = p.vpnFallback }
+    return { ok = true, tailscale = p.tailscale, wireguard = p.wireguard, vpnFallback = p.vpnFallback, socksLinks = p.socksLinks }
 end
 
 local function active_status()
@@ -237,7 +264,7 @@ local function speed_paths(s, device)
     for _, path in ipairs(s.paths) do
         if path.online and path.priority ~= 'never' then
             if not path.standby and (device == 'tunbond' or path.device == device) then allowed = true end
-            paths[#paths + 1] = table.concat({path.name, path.device, path.priority, path.reconnects}, ':')
+            paths[#paths + 1] = table.concat({path.name, path.device, path.priority, path.reconnects, path.autoSocks and 1 or 0}, ':')
         end
     end
     if allowed then return table.concat(paths, ',') end

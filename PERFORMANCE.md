@@ -1,5 +1,40 @@
 # LinkBond performance checks
 
+## Unequal links in 1.11
+
+A slow path could delay packets already delivered on a faster one. Version 1.10 estimated at least 1,024 bytes per millisecond even after measuring a lower rate. Its minimum 128 KiB queue allowance represents about 260 ms of data at 4 Mbps. The receiver normally waits up to 150 ms without progress for missing packets.
+
+Version 1.11 uses each path’s measured delivery rate. It limits outstanding bytes when a path trails the lowest round-trip time by more than 20 ms or delivers less than half the fastest rate. The smaller allowance covers a round trip of data plus a receipt block, with a minimum of two 16 KiB blocks. A faster path can send ahead by half the delay difference, up to 75 ms. Each end schedules its own direction.
+
+### Dashboard speed test
+
+We ran the four-stream HTTPS measurement against a local responder in a Debian 13 ARM64 VM. The two virtual links had limits of 22/25 Mbps at 70 ms RTT and 4/18 Mbps at 100 ms RTT. We rotated the order of three comparisons and checked the source of each connection. Figures are medians of three runs, in Mbps.
+
+| Path | 1.10 down | 1.11 down | 1.10 up | 1.11 up |
+| --- | ---: | ---: | ---: | ---: |
+| Faster link directly | 20.50 | 20.53 | 23.21 | 23.25 |
+| Tunnel on faster link alone | 18.75 | 18.66 | 21.46 | 21.14 |
+| Both links, Primary | 15.76 | 21.28 | 21.93 | 23.96 |
+
+Both links carried traffic. The new bonded median beat the faster direct link by about 4% down and 3% up. One of the three bonded uploads was slower than the direct link. These virtual links do not predict the result on a phone or a Slate 7.
+
+### Throughput, CPU and recovery
+
+We ran the ARM64 client and server in separate network namespaces in a four-vCPU Debian 13 VM with Linux 6.12.111. We disabled TSO, GSO and GRO on both ends of each virtual link. Each trial used four parallel iperf3 streams for six seconds per direction, with tunnel pings every 100 ms. Each cell shows the median of three trials, 1.10 to 1.11. CPU seconds per decimal GB include both LinkBond processes and their child processes. The VMs shared a host with other work, so CPU results vary with load.
+
+| Links (down/up Mbps, RTT) | Flow | Mbps | CPU s/GB | Loaded p95 ms |
+| --- | --- | ---: | ---: | ---: |
+| 22/25, 70 ms + 4/18, 100 ms | Download | 17.30 → 20.79 | 40.07 → 21.09 | 381 → 340 |
+| | Upload | 31.08 → 32.96 | 27.37 → 20.57 | 247 → 237 |
+| 100/70, 8 ms + 22/10, 90 ms | Download | 98.02 → 96.98 | 12.92 → 10.39 | 129 → 124 |
+| | Upload | 62.99 → 68.91 | 16.77 → 10.33 | 163 → 137 |
+| Two 120/120, 8 ms | Download | 209.71 → 211.43 | 9.35 → 9.05 | 42.1 → 41.7 |
+| | Upload | 211.94 → 211.05 | 8.99 → 8.38 | 41.9 → 41.9 |
+
+The largest delay difference cost about 1% in download speed and gained about 9% on upload. In a separate ten-second test on equal links, we dropped all packets on one link for 3.4 seconds. Every one-second interval delivered data in both versions. The longest gap between ping replies changed from 226 to 170 ms during download and from 150 to 154 ms during upload.
+
+We also sent a 40 MiB file in each direction on two 25 Mbps links with 10 ms RTT. We dropped all traffic on the first link for 8.5 seconds during each transfer. Both finished with matching SHA-256 checksums, the original session and both paths online.
+
 ## CPU use in 1.7
 
 December 18, 2026. These tests compare local 1.6.0 and 1.7.0 ARM64 builds in two Debian 13 VMs. Each VM had two virtual CPUs and ran Linux 6.12.111. The endpoints and traffic generators shared the CPUs. These measurements do not predict the speed of a Slate 7, a physical WAN or a VPS.

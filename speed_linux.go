@@ -157,6 +157,10 @@ func routerSpeed(ctx context.Context, device, direction string) error {
 		return nil
 	}
 	defer lock.Close()
+	wan, err := speedUplink(device)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
 	defer cancel()
 	// HTTP/2 would multiplex requests onto a single TCP connection.
@@ -168,7 +172,7 @@ func routerSpeed(ctx context.Context, device, direction string) error {
 		MaxConnsPerHost:     speedStreams,
 		DisableCompression:  true,
 		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
-			return dialWAN(ctx, uplink{Device: device}, address, false)
+			return dialWAN(ctx, wan, address, false)
 		},
 	}
 	defer transport.CloseIdleConnections()

@@ -6,7 +6,7 @@ LinkBond combines two or more internet connections through a Linux server you co
 
 For example, use hotel Wi-Fi and a phone’s cellular connection together. A single download can use both links. If the Wi-Fi drops, the download can continue over cellular with the same public IPv4 address.
 
-[Download LinkBond](https://github.com/yannelli/linkbond/releases/latest) · [Guided setup](#how-do-i-set-it-up) · [Speed test](#how-do-i-compare-uplink-speeds) · [Compare alternatives](docs/speedify-openmptcprouter-alternatives.md) · [Modes](#which-mode-should-i-use) · [Link priorities](#how-do-i-set-link-priorities) · [Router VPNs](#can-i-run-a-router-vpn-over-linkbond) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
+[Download LinkBond](https://github.com/yannelli/linkbond/releases/latest) · [Guided setup](#how-do-i-set-it-up) · [Speed test](#how-do-i-compare-uplink-speeds) · [Compare alternatives](docs/speedify-openmptcprouter-alternatives.md) · [Modes](#which-mode-should-i-use) · [Link priorities](#how-do-i-set-link-priorities) · [Auto SOCKS](#can-a-tethered-link-use-auto-socks) · [Router VPNs](#can-i-run-a-router-vpn-over-linkbond) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
 
 <p align="center"><img src="docs/assets/dashboard.png" width="960" alt="LinkBond dashboard comparing speeds, providers, delay and quality on two online connections"></p>
 
@@ -23,11 +23,11 @@ For example, use hotel Wi-Fi and a phone’s cellular connection together. A sin
 | Linux client | The same Linux platforms with systemd, TUN and `iproute2`. Each connection needs a distinct IPv4 address and a default route. |
 | Linux processors | x86-64 (Intel/AMD), ARM64 and ARMv7. The installer picks the binary automatically. |
 
-We [tested LinkBond 1.10.0 on a Slate 7](CONTRIBUTING.md#parallel-speed-tests-in-1100) with Ethernet and USB tethering. Both links carried traffic, but the fastest direct connection beat the tunnel. In a lab with two 25 Mbps links, the tunnel reached 37.5 Mbps down and 44.2 Mbps up. In a separate [test with two virtual links](PERFORMANCE.md#recovery-and-compatibility), an upload and a download each continued through an 8.5-second outage on one link. The dashboard previews use example data.
+In a [lab test with two unequal links](PERFORMANCE.md#unequal-links-in-111), median bonded download speed rose from 15.76 Mbps in 1.10 to 21.28 Mbps in 1.11. The faster link alone measured 20.53 Mbps. Results depend on link speeds, delay and the server. The dashboard previews use example data.
 
 ## How do I set it up?
 
-On a Mac or Linux computer, [download `linkbond-1.10.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.10.0/linkbond-1.10.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
+On a Mac or Linux computer, [download `linkbond-1.11.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.11.0/linkbond-1.11.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
 
 ```sh
 sh setup.sh
@@ -81,11 +81,11 @@ LinkBond routes public IPv4 traffic. By default, local networks, IPv6 and guest 
 
 ## How do I compare uplink speeds?
 
-On a connected Slate 7, open **Applications → LinkBond → Speed test**. Leave **Each active link** selected, or choose one uplink to compare with LinkBond. Select **Start test**. The router opens four parallel HTTPS connections to Cloudflare to measure download and upload speeds. It tests each selected uplink directly, then the live tunnel. **Stop** finishes the current measurement and skips the rest.
+On a connected Slate 7, open **Applications → LinkBond → Speed test**. Leave **Each active link** selected, or choose one uplink to compare with LinkBond. Select **Start test**. The router opens four parallel HTTPS connections to Cloudflare to measure download and upload speeds. It tests each selected uplink on its own, including any required proxy, then the live tunnel. **Stop** finishes the current measurement and skips the rest.
 
 <p align="center"><img src="docs/assets/speed-test.png" width="860" alt="Example download and upload results for Ethernet, tethering and the combined LinkBond tunnel"></p>
 
-Compare the **LinkBond** row with your fastest direct link. Your current mode, priorities, server and other traffic affect the result. The test adapts to the connection speed, with enough data for about three seconds at 2.5 Gbps per direction. One direct link and the tunnel can use up to **4 GB** of test data. Two direct links and the tunnel can use up to **6 GB**. Allow for overhead and extra copies. [How the test measures speed](docs/operations.md#speed-test)
+Compare the **LinkBond** row with your fastest individual link. Your current mode, priorities, server and other traffic affect the result. The test adapts to the connection speed, with enough data for about three seconds at 2.5 Gbps per direction. One uplink and the tunnel can use up to **4 GB** of test data. Two uplinks and the tunnel can use up to **6 GB**. Allow for overhead and extra copies. [How the test measures speed](docs/operations.md#speed-test)
 
 ## Which mode should I use?
 
@@ -122,6 +122,16 @@ Keep both links on **Primary** for maximum speed. To save mobile data, set your 
 
 [Upgrade the server first](docs/operations.md#upgrade-or-remove-linkbond). Secondary and Backup require 1.5 or later on both ends. [How priorities work](docs/operations.md#link-priorities)
 
+## Can a tethered link use Auto SOCKS?
+
+Yes. On the Slate 7, LinkBond 1.11 follows the WAN selected by [Auto SOCKS](https://github.com/yannelli/gl-inet-socks5) when that app is on. To require a proxy on a particular link, even when another WAN is the default:
+
+1. Start the SOCKS5 proxy on the phone. In **VPN → Auto SOCKS**, save its port. Leave the address blank to use the phone’s gateway address, or enter its IPv4 address.
+2. In **Applications → LinkBond → Connection settings → Link priorities**, check **Require Auto SOCKS** under **Tethering** and select **Apply**. You can leave the Auto SOCKS switch off when only LinkBond needs the proxy.
+3. Look for **Auto SOCKS · TCP** under **Technical details**. If the proxy fails, LinkBond retries it on that link. Other working links can still carry traffic.
+
+Each proxied link carries the encrypted tunnel over TCP through SOCKS5. Other links can use MPTCP. If every link fails, normal router fallback still applies. [Proxy selection, VPNs and troubleshooting](docs/operations.md#auto-socks)
+
 ## Can I run a router VPN over LinkBond?
 
 Yes. In LinkBond 1.6 or later, open **Applications → LinkBond → Connection settings → Router VPN clients** on the Slate 7. Turn on **Tailscale**, **GL.iNet WireGuard clients** or both, then click **Apply**. Both switches start off. Configure the VPN and choose which devices use it in the router’s VPN settings.
@@ -131,13 +141,13 @@ LinkBond carries the selected router clients’ public IPv4 connections, regardl
 - **Use normal WAN** (default): If the bond goes down, the VPN can reconnect over any WAN. IPv6 uses normal routing.
 - **Block selected VPNs**: While LinkBond is enabled, block those clients’ public IPv4 connections during outages and their public IPv6 connections at all times. Turning off LinkBond removes the block.
 
-An active GL.iNet WireGuard client pauses LinkBond unless you select WireGuard. OpenVPN clients and Auto SOCKS still pause LinkBond. [How LinkBond detects VPN traffic and handles outages](docs/operations.md#router-vpn-clients)
+An active GL.iNet WireGuard client pauses LinkBond unless you select WireGuard. An active OpenVPN client also pauses LinkBond. [How LinkBond detects VPN traffic and handles outages](docs/operations.md#router-vpn-clients)
 
 ## Common questions about internet bonding
 
 ### Can I combine home broadband and 5G for one download?
 
-Yes. Connect both services as active internet connections on the router or Linux computer. In Bonded mode, LinkBond can split packets from one download across both. The slower link’s delay and the server’s bandwidth affect the result. [See tests with equal and mismatched links](PERFORMANCE.md#two-simulated-wans).
+Yes. Connect both services as active internet connections on the router or Linux computer. In Bonded mode, LinkBond can split packets from one download across both. The slower link’s delay and the server’s bandwidth affect the result. [See tests with equal and mismatched links](PERFORMANCE.md#unequal-links-in-111).
 
 ### Which ISP is each connection using?
 

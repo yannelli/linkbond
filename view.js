@@ -13,6 +13,7 @@ const priorityHelp = {
 }
 const vpnFallbacks = { wan: 'Use normal WAN', block: 'Block selected VPNs' }
 const vpnSaveError = 'VPN settings were not saved. Update LinkBond on the router and reload this page.'
+const socksSaveError = 'Auto SOCKS settings were not saved. Update LinkBond on the router and reload this page.'
 const savedNotice = 'Settings saved.'
 const linkNames = Object.assign(Object.create(null), { wan: 'WAN', secondwan: 'Second WAN', wwan: 'Wi-Fi repeater', tethering: 'Tethering' })
 const linkName = name => linkNames[name] || name
@@ -75,6 +76,9 @@ const css = `
 .lb .lb-split > * { flex:1 1 300px; min-width:0 }
 .lb .lb-split > .lb-chart { flex:1.5 1 360px }
 .lb .lb-split > .lb-links { flex-basis:340px }
+.lb .lb-priority { display:flex; flex-direction:column }
+.lb .lb-socks { display:flex; align-items:center; gap:8px; margin-top:auto; min-height:40px; cursor:pointer }
+.lb .lb-socks input { width:16px; height:16px; margin:0; accent-color:var(--primary) }
 .lb .lb-vpns .lb-header { min-height:36px; flex-wrap:nowrap }
 .lb .lb-vpns .lb-row { flex-shrink:0 }
 .lb .lb-rule { border-top:1px solid var(--divider); padding-top:16px; margin-top:16px }
@@ -135,7 +139,7 @@ const css = `
   .lb .lb-stat { font-size:13px }
   .lb .lb-plot svg { height:108px }
   .lb .lb-empty { height:144px }
-  .lb .lb-button, .lb .lb-field .el-input__inner, .lb .lb-vpns .lb-header { min-height:44px }
+  .lb .lb-button, .lb .lb-field .el-input__inner, .lb .lb-socks, .lb .lb-vpns .lb-header { min-height:44px }
   .lb .lb-field .el-input__inner { font-size:16px }
   .lb .lb-steps { align-items:flex-start; gap:4px; font-size:13px }
   .lb .lb-steps li { flex:1; flex-direction:column; text-align:center; gap:6px }
@@ -155,7 +159,11 @@ const css = `
 
 function saved(config) {
   const { client, mode, profile } = config
-  return { single: !!client, client, mode, profile, priorityChanges: null, vpnChanges: null }
+  return { single: !!client, client, mode, profile, priorityChanges: null, socksChanges: null, vpnChanges: null }
+}
+
+function supportsSocks(config) {
+  return typeof config.hasAutoSocks === 'boolean' && !!config.socksLinks && typeof config.socksLinks === 'object'
 }
 
 function supportsVPN(config) {
@@ -169,9 +177,19 @@ function changedFields(edits, name, value, current) {
   return Object.keys(changes).length ? changes : null
 }
 
-function samePriorities(a = {}, b = {}) {
+function sameLinks(a, b) {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return a === b
   const names = Object.keys(a)
   return names.length === Object.keys(b).length && names.every(name => a[name] === b[name])
+}
+
+function editedLinks(current, edits, reset) {
+  const links = { ...current }
+  for (const [name, value] of Object.entries(edits)) {
+    if (value === reset) delete links[name]
+    else links[name] = value
+  }
+  return links
 }
 
 function connection({ enabled, profile, mode, status: s }) {
@@ -214,7 +232,8 @@ function sameSpeedPaths(a, b) {
   const paths = speedPaths(a), previous = speedPaths(b)
   return paths.length === previous.length && paths.every((p, i) => {
     const old = previous[i]
-    return p.device === old.device && p.name === old.name && p.priority === old.priority && p.reconnects === old.reconnects
+    return p.device === old.device && p.name === old.name && p.priority === old.priority &&
+      p.reconnects === old.reconnects && !!p.autoSocks === !!old.autoSocks
   })
 }
 
@@ -347,9 +366,10 @@ module.exports = {
           this.history.push({ at: s.updated, rx: s.rxRate, tx: s.txRate })
         }
         const vpnChanged = config.tailscale !== old.tailscale || config.wireguard !== old.wireguard || config.vpnFallback !== old.vpnFallback
-        if (vpnChanged && this.notice === savedNotice) this.notice = ''
+        const socksChanged = !sameLinks(config.socksLinks, old.socksLinks)
+        if ((vpnChanged || socksChanged) && this.notice === savedNotice) this.notice = ''
         const changed = !sameSession || config.enabled !== old.enabled || config.profile !== old.profile ||
-          config.client !== old.client || config.mode !== old.mode || vpnChanged || !samePriorities(config.priorities, old.priorities)
+          config.client !== old.client || config.mode !== old.mode || vpnChanged || socksChanged || !sameLinks(config.priorities, old.priorities)
         if (changed || s.state !== previous.state) this.invalidateResult()
         if ((this.speed || this.speedDevice) && (changed || !online.includes(s.state) || s.mode !== previous.mode || !sameSpeedPaths(s, previous))) {
           this.invalidateSpeed()
@@ -436,15 +456,14 @@ module.exports = {
         this.notice = vpnSaveError
         return
       }
+      if (settings.socksChanges && !supportsSocks(this.config)) {
+        this.notice = socksSaveError
+        return
+      }
       const changes = { enabled, client, mode: settings.mode, ...settings.vpnChanges }
       if (action === 'apply' || enabled) changes.profile = settings.profile
-      if (settings.priorityChanges) {
-        changes.priorities = { ...this.config.priorities }
-        for (const [name, value] of Object.entries(settings.priorityChanges)) {
-          if (value === 'primary') delete changes.priorities[name]
-          else changes.priorities[name] = value
-        }
-      }
+      if (settings.priorityChanges) changes.priorities = editedLinks(this.config.priorities, settings.priorityChanges, 'primary')
+      if (settings.socksChanges) changes.socksLinks = editedLinks(this.config.socksLinks, settings.socksChanges, false)
       if (!testing && settings.single && !client) {
         this.tab = 'general'
         this.notice = 'Choose a device or enter its IPv4 address.'
@@ -462,6 +481,8 @@ module.exports = {
         if (testing) {
           this.result = (result.ok ? 'Test passed. ' : 'Test failed. ') + result.message
           if (result.ok) this.setup = false
+        } else if (result.ok && changes.socksLinks && !sameLinks(changes.socksLinks, result.socksLinks)) {
+          this.notice = socksSaveError
         } else if (result.ok && settings.vpnChanges && Object.keys(settings.vpnChanges).some(key => result[key] !== changes[key])) {
           this.notice = vpnSaveError
         } else if (result.ok) {
@@ -572,7 +593,9 @@ module.exports = {
         run.stopping = true
         run.message = 'Stopping after this measurement…'
       }
-      const direct = selected.length === 1 ? linkName(selected[0].name) : 'each active link'
+      const target = selected.length === 1 ? linkName(selected[0].name) : 'each active link'
+      const route = selected.some(p => p.autoSocks) ?
+        (selected.length === 1 ? 'through Auto SOCKS' : 'with its current proxy settings') : 'directly'
       const budgetGB = 2 * (selected.length + 1)
       return h('div', { class: 'lb-rule lb-compare' }, [
         h('div', { class: 'lb-header' }, [
@@ -583,7 +606,7 @@ module.exports = {
         ]),
         h('div', { class: 'lb-note' }, this.draft ? 'Apply or cancel your changes to run a speed test.' : !ready || !selected.length ?
           'Connect LinkBond with an active link to run a speed test.' :
-          `The router tests ${direct} directly, then LinkBond. Each path uses four concurrent streams to Cloudflare. Up to ${budgetGB} GB total, plus tunnel overhead and extra copies.`),
+          `The router tests ${target} ${route}, then LinkBond. Each path uses four concurrent streams to Cloudflare. Up to ${budgetGB} GB total, plus tunnel overhead and extra copies.`),
         h('div', { attrs: { role: 'status' }, class: { 'lb-note': !!run } }, run && run.message),
         run && run.rows && run.rows.length ? speedTable(h, run.rows, onlinePaths) : null
       ])
@@ -633,24 +656,44 @@ module.exports = {
         this.notice && (setupError || !Object.keys(servers).length) ? h('div', { class: 'lb-alert', attrs: { role: 'alert' } }, this.notice) : null
       ])
     },
-    priorityFields(h, edits, disabled) {
-      const { links, status } = this.config
+    priorityFields(h, { priorityChanges, socksChanges }, disabled) {
+      const { links, status, hasAutoSocks, socksLinks } = this.config
       const current = Object.assign(Object.create(null), this.config.priorities)
-      const selected = Object.assign(Object.create(null), current, edits)
+      const selected = Object.assign(Object.create(null), current, priorityChanges)
+      const socks = { ...socksLinks, ...socksChanges }
+      const showSocks = supportsSocks(this.config) && (hasAutoSocks || Object.keys(socks).length > 0)
       const names = new Set(Array.isArray(links) ? links : [])
       if (Array.isArray(status.paths)) for (const path of status.paths) names.add(path.name)
       for (const name of Object.keys(selected)) names.add(name)
+      for (const name of Object.keys(socks)) names.add(name)
       if (!names.size) return null
       const change = (name, value) => {
-        this.edit({ priorityChanges: changedFields(edits, name, value, current[name] || 'primary') })
+        this.edit({ priorityChanges: changedFields(priorityChanges, name, value, current[name] || 'primary') })
+      }
+      const requireSocks = (name, value) => {
+        this.edit({ socksChanges: changedFields(socksChanges, name, value, socksLinks[name] === true) })
       }
       return h('div', [
         h('div', { class: 'lb-note' }, 'Standby links still send heartbeats. Normal WAN traffic can use any link.'),
         h('div', { class: 'lb-grid lb-gap' }, [...names].map(name => {
           const value = selected[name] || 'primary'
-          return select(h, 'linkbond-priority-' + name, linkName(name), value, priorities,
+          const field = select(h, 'linkbond-priority-' + name, linkName(name), value, priorities,
             priority => change(name, priority), disabled, priorityHelp[value])
-        }))
+          if (!showSocks) return field
+          const id = 'linkbond-socks-' + name
+          return h('div', { key: id, class: 'lb-priority' }, [field,
+            h('label', { class: 'lb-socks' }, [h('input', {
+              attrs: { type: 'checkbox', id, disabled, 'aria-label': 'Require Auto SOCKS on ' + linkName(name),
+                'aria-describedby': 'linkbond-socks-note' },
+              domProps: { checked: socks[name] === true }, on: { change: event => requireSocks(name, event.target.checked) }
+            }), 'Require Auto SOCKS'])
+          ])
+        })),
+        showSocks ? h('div', { class: 'lb-note', attrs: { id: 'linkbond-socks-note' } },
+          'By default, LinkBond uses Auto SOCKS on the plugin’s selected WAN when the plugin is on. ' +
+          'Checked links use the saved port at the saved address or the link’s gateway, even when the plugin is off. ' +
+          'LinkBond never connects directly on a checked link.') : null,
+        showSocks && !hasAutoSocks ? h('div', { class: 'lb-note' }, 'Reinstall Auto SOCKS or uncheck the links to use them with LinkBond.') : null
       ])
     },
     vpnFields(h, edits, disabled) {
@@ -740,7 +783,7 @@ module.exports = {
       return h('div', [
         h('div', { class: 'lb-header' }, [title, paired === true && !start && !this.waiting && !enabled ?
           button(h, 'Add server', add, busy) : null]),
-        ...this.settingsTabs(h, general, this.priorityFields(h, settings.priorityChanges, busy), this.vpnFields(h, settings.vpnChanges, busy)),
+        ...this.settingsTabs(h, general, this.priorityFields(h, settings, busy), this.vpnFields(h, settings.vpnChanges, busy)),
         this.waiting ? h('div', { class: 'lb-gap', attrs: { role: 'status' } }, 'Paired. Waiting for the router to load the new server…') : null,
         h('div', { attrs: { role: 'status' }, class: { 'lb-alert': !!this.notice } }, this.notice),
         start || this.draft ? h('div', { class: 'lb-row lb-rule lb-save' }, [
@@ -841,7 +884,7 @@ module.exports = {
         const state = excluded ? 'Never' : !p.online ? 'Offline · Retrying…' : p.standby ? 'Standby' : 'Online'
         const device = p.name.startsWith('modem') ? 'modem' : p.name === 'tethering' || p.name === 'wwan' ? p.name : 'wan'
         const priority = priorities[p.effectivePriority || p.priority]
-        const info = [priority, p.online && p.isp].filter(Boolean).join(' · ')
+        const info = [priority, p.autoSocks && 'Auto SOCKS', p.online && p.isp].filter(Boolean).join(' · ')
         return h('div', { class: 'lb-rule lb-link', key: p.device }, [
           h('div', { class: 'lb-header' }, [h('strong', [icon(h, device), linkName(p.name)]),
             h('span', [dot(h, color), state])]),
@@ -855,9 +898,13 @@ module.exports = {
         ])
       }
       const metric = (label, value) => h('div', { class: 'lb-header' }, [muted(h, label), h('span', value)])
+      const transport = p => {
+        if (p.autoSocks) return p.online ? 'Auto SOCKS · TCP' : 'Auto SOCKS · Offline'
+        return p.online ? (p.mptcp ? 'MPTCP' : 'TCP fallback') : 'Offline'
+      }
       const details = p => h('div', { key: p.device }, [
         h('strong', linkName(p.name) + ' · ' + p.device),
-        metric('Transport', p.online ? (p.mptcp ? 'MPTCP' : 'TCP fallback') : 'Offline'),
+        metric('Transport', transport(p)),
         metric('RTT', latency(p, 'rtt')), metric('Jitter', latency(p, 'jitter')),
         metric('Skipped copies', p.drops.toLocaleString()), metric('Reconnects', p.reconnects.toLocaleString()),
         metric('Voice quality (MOS)', mos(p, ' / 4.5'))

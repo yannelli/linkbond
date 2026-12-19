@@ -16,9 +16,12 @@ bypass="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0
 mode=${1-}
 client=${2-}
 tailscale=${3-}
-case "$mode:$#:$tailscale" in
-    up:1:|up:2:|up:3:tailscale|down:1:) ;;
-    *) fail 'Usage: linkbond-routes up [clientIPv4 [tailscale]] | down' ;;
+autosocks=
+case "$mode:$#:$tailscale:${4-}" in
+    up:1::|up:2::|up:3:tailscale:|down:1::) ;;
+    up:3:autosocks:) autosocks=yes; tailscale= ;;
+    up:4:tailscale:autosocks) autosocks=yes ;;
+    *) fail 'Usage: linkbond-routes up [clientIPv4 [tailscale] [autosocks]] | down' ;;
 esac
 
 source=${client:-all}
@@ -117,11 +120,18 @@ mss_out=
 mss_in=
 nat=
 ts_input=
+prefer=
+# Match the LAN policy here. A prerouting fib lookup with iif checks the reverse path.
+if [ -n "$autosocks" ]; then
+    prefer="iifname \"br-lan\" ${client:+ip saddr $client }tcp dport != 53"
+fi
+current_prefer=
 while read -r line; do
     case "$line" in
         ''|'table ip linkbond {'|'}'|'chain linkbond_mss {'|'chain linkbond_nat {'|'chain linkbond_ts {') ;;
         'type filter hook forward priority -151; policy accept;'|'type nat hook postrouting priority 99; policy accept;') ;;
-        'type filter hook input priority -1; policy accept;') ;;
+        'type filter hook input priority -1; policy accept;'|'chain linkbond_prefer {'|'type nat hook prerouting priority -102; policy accept;') ;;
+        'iifname "br-lan" '*'tcp dport != 53 ip daddr != { '*' } fib daddr type unicast dnat to ip daddr comment "linkbond-prefer"') current_prefer=${line%% ip daddr != *} ;;
         'iifname != "tunbond" meta l4proto udp socket mark & 0x00ff0000 == 0x00080000 ip saddr != { '*' } drop comment "linkbond-ts"') ts_input=tailscale ;;
         "$forward tcp flags "*'tcp option maxseg size set 1340 comment "linkbond-mss-out"') mss_out=yes ;;
         "$reply tcp flags "*'tcp option maxseg size set 1340 comment "linkbond-mss-in"') mss_in=yes ;;
@@ -139,7 +149,7 @@ if [ -n "$handle" ] && { [ "$mode" = down ] || [ "$current" != "$allow" ]; }; th
 fi
 if [ -n "$app" ]; then
     [ -n "$mss_out$mss_in$nat" ] || fail 'Unrecognized nft table ip linkbond.'
-    if [ "$mode" = down ] || [ -z "$mss_out" ] || [ -z "$mss_in" ] || [ -z "$nat" ] || [ "$ts_input" != "$tailscale" ]; then
+    if [ "$mode" = down ] || [ -z "$mss_out" ] || [ -z "$mss_in" ] || [ -z "$nat" ] || [ "$ts_input" != "$tailscale" ] || [ "$current_prefer" != "$prefer" ]; then
         batch="$batch
 delete table ip linkbond"
         app=
@@ -172,10 +182,15 @@ add rule ip linkbond linkbond_mss $forward $clamp comment \"linkbond-mss-out\"
 add rule ip linkbond linkbond_mss $reply $clamp comment \"linkbond-mss-in\"
 add chain ip linkbond linkbond_nat { type nat hook postrouting priority 99; policy accept; }
 add rule ip linkbond linkbond_nat oifname \"tunbond\" masquerade comment \"linkbond-nat\""
+        local_nets=
+        for net in $bypass; do local_nets="${local_nets:+$local_nets, }$net"; done
+        if [ -n "$prefer" ]; then
+            batch="$batch
+add chain ip linkbond linkbond_prefer { type nat hook prerouting priority -102; policy accept; }
+add rule ip linkbond linkbond_prefer $prefer ip daddr != { $local_nets } fib daddr type unicast dnat to ip daddr comment \"linkbond-prefer\""
+        fi
         if [ -n "$tailscale" ]; then
             # Tailscale peers can keep sending to the old WAN after the bond recovers.
-            local_nets=
-            for net in $bypass; do local_nets="${local_nets:+$local_nets, }$net"; done
             batch="$batch
 add chain ip linkbond linkbond_ts { type filter hook input priority -1; policy accept; }
 add rule ip linkbond linkbond_ts iifname != \"tunbond\" meta l4proto udp socket mark & 0x00ff0000 == 0x00080000 ip saddr != { $local_nets } drop comment \"linkbond-ts\""

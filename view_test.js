@@ -25,6 +25,7 @@ function dashboard(t, config = fresh) {
       this.actions = {}
       this.buttons = {}
       this.switches = {}
+      this.checkboxes = {}
       this.fields = {}
       this.tabs = {}
       this.panels = {}
@@ -35,6 +36,10 @@ function dashboard(t, config = fresh) {
         if (data?.attrs?.role === 'tab') this.tabs[children] = data
         if (data?.attrs?.role === 'tabpanel') this.panels[data.attrs.id] = data.attrs
         if (tag === 'gl-switch') this.switches[data.attrs['aria-label']] = data
+        if (tag === 'input' && data.attrs.type === 'checkbox') {
+          this.checkboxes[data.attrs.id] = data
+          this.actions[data.attrs.id] = checked => data.on.change({ target: { checked } })
+        }
         if (tag === 'select') {
           this.fields[data.attrs.id] = data.attrs
           this.actions[data.attrs.id] = value => data.on.change({ target: { value } })
@@ -193,6 +198,80 @@ test('link edits survive polling, merge with saved links and reset to Primary', 
   assert.equal(vm.draft, null)
   assert.equal(vm.calls.length, 1)
   assert.match(vm.text(), /Uses Secondary for modems/)
+})
+
+test('Auto SOCKS edits follow logical links across polling, unplugging, tab changes and cancel', async t => {
+  const vm = dashboard(t, { ...off, links: ['wan'], hasAutoSocks: false, socksLinks: [] })
+  const id = 'linkbond-socks-wan'
+  assert.doesNotMatch(vm.text(), /Require Auto SOCKS/)
+  vm.nextConfig = { ...vm.config, hasAutoSocks: true }
+  await vm.refresh()
+  vm.text()
+  vm.tabs['Link priorities'].on.click()
+  assert.match(vm.text(), /Require Auto SOCKS.*selected WAN.*saved port.*saved address.*gateway.*plugin is off.*never connects directly/)
+  assert.equal(vm.checkboxes[id].attrs['aria-label'], 'Require Auto SOCKS on WAN')
+  assert.equal(vm.checkboxes[id].domProps.checked, false)
+  vm.actions[id](true)
+  vm.text()
+  vm.actions[id](false)
+  assert.equal(vm.draft, null)
+  vm.text()
+  vm.actions[id](true)
+  vm.tabs.General.on.click()
+  vm.nextConfig = { ...vm.config, links: [], socksLinks: { unplugged: true } }
+  await vm.refresh()
+  vm.text()
+  vm.tabs['Link priorities'].on.click()
+  vm.text()
+  assert.equal(vm.checkboxes[id].domProps.checked, true)
+  assert.equal(vm.checkboxes['linkbond-socks-unplugged'].domProps.checked, true)
+  vm.actions['linkbond-priority-wan']('secondary')
+  vm.text()
+  vm.reply = { ok: true, socksLinks: { wan: true, unplugged: true } }
+  await vm.actions.Apply()
+  assert.deepEqual(vm.calls[0].params, { enabled: false, client: '', profile: 'vps', mode: 'redundant',
+    priorities: { wan: 'secondary' }, socksLinks: { wan: true, unplugged: true } })
+  assert.equal(vm.draft, null)
+  assert.match(vm.text(), /Settings saved/)
+  vm.nextConfig = { ...vm.config, hasAutoSocks: false, socksLinks: { wan: true } }
+  await vm.refresh()
+  assert.match(vm.text(), /Reinstall Auto SOCKS/)
+  assert.doesNotMatch(vm.text(), /Settings saved/)
+  vm.actions[id](false)
+  vm.text()
+  vm.actions.Cancel()
+  vm.text()
+  assert.equal(vm.checkboxes[id].domProps.checked, true)
+  vm.actions[id](false)
+  vm.text()
+  vm.reply = { ok: true, socksLinks: [] }
+  await vm.actions.Apply()
+  assert.deepEqual(vm.calls[1].params.socksLinks, {})
+  assert.equal(vm.draft, null)
+  assert.doesNotMatch(vm.text(), /Require Auto SOCKS/)
+})
+
+test('Auto SOCKS changes require RPC support and an exact acknowledgement, including clears', async t => {
+  const vm = dashboard(t, { ...off, links: ['wan'], hasAutoSocks: true, socksLinks: { wan: true } })
+  vm.text()
+  vm.actions['linkbond-socks-wan'](false)
+  vm.text()
+  vm.reply = { ok: true }
+  await vm.actions.Apply()
+  assert.match(vm.text(), /Auto SOCKS settings were not saved.*Update LinkBond/)
+  assert.equal(vm.config.socksLinks.wan, true)
+  assert.equal(vm.checkboxes['linkbond-socks-wan'].domProps.checked, false)
+  vm.nextConfig = { ...off, links: ['wan'] }
+  await vm.refresh()
+  assert.doesNotMatch(vm.text(), /Require Auto SOCKS/)
+  await vm.actions.Apply()
+  assert.equal(vm.calls.length, 1)
+  vm.actions.Cancel()
+  vm.actions['linkbond-priority-wan']('backup')
+  vm.text()
+  await vm.actions.Apply()
+  assert.deepEqual(vm.calls[1].params.priorities, { wan: 'backup' })
+  assert.ok(!('socksLinks' in vm.calls[1].params))
 })
 
 test('VPN edits survive polling, save only changed fields and cancel independently of LAN scope', async t => {
@@ -414,6 +493,29 @@ test('speed results survive updated metrics and ISP names but expire on path cha
   assert.equal(vm.calls.length, 5)
   assert.doesNotMatch(vm.text(), /12.0 Mbps/)
   assert.match(vm.text(), /The connection changed/)
+})
+
+test('Auto SOCKS status and speed comparisons follow the actual path, including an offline proxy', async t => {
+  const proxy = { ...wan, autoSocks: true, mptcp: true, isp: 'Example Mobile' }
+  const vm = comparison(t, [proxy, { ...second, online: false, autoSocks: true, mptcp: true }])
+  vm.config.hasAutoSocks = true
+  vm.config.socksLinks = []
+  const text = vm.text()
+  assert.equal(vm.checkboxes['linkbond-socks-wan'].domProps.checked, false)
+  assert.match(text, /WAN through Auto SOCKS, then LinkBond/)
+  assert.match(text, /Primary · Auto SOCKS · Example Mobile.*Second WAN.*Offline.*Primary · Auto SOCKS/)
+  assert.match(text, /Technical details.*Transport Auto SOCKS · TCP.*Transport Auto SOCKS · Offline/)
+  assert.doesNotMatch(text, /MPTCP|TCP fallback/)
+  vm.reply = measured
+  const pending = vm.actions['Start test']()
+  vm.text()
+  assert.equal(vm.checkboxes['linkbond-socks-wan'].attrs.disabled, true)
+  await pending
+  assert.match(vm.text(), /Test complete/)
+  vm.nextConfig = { ...vm.config, status: { ...vm.config.status, paths: [{ ...proxy, autoSocks: false }] } }
+  await vm.refresh()
+  assert.doesNotMatch(vm.text(), /Test complete|12.0 Mbps|Primary · Auto SOCKS/)
+  assert.match(vm.text(), /Transport MPTCP/)
 })
 
 test('single link status distinguishes standby, Never and path errors', t => {

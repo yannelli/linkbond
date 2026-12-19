@@ -75,6 +75,39 @@ func TestPathDelayAtMeasuredRate(t *testing.T) {
 	}
 }
 
+func TestUnequalPathBacklog(t *testing.T) {
+	now := time.Now()
+	b := newBond(nil, true)
+	for id := uint32(1); id <= 2; id++ {
+		l := &lane{stats: &health{}, queue: make(chan *packetFrame, 1), feedbackAt: now, progressAt: now}
+		l.stats.rtt.Store(int64(70 * time.Millisecond))
+		b.lanes[id] = l
+	}
+	fast, slow := b.lanes[1], b.lanes[2]
+	fast.rate.perMS, slow.rate.perMS = 2500, 500
+	fast.assigned, slow.assigned = 200000, 45000
+	if b.choosePath(now) != fast {
+		t.Fatal("overestimated a low-rate path's delivery speed")
+	}
+	fast.assigned = 300000
+	if b.choosePath(now) != slow {
+		t.Fatal("slow path did not take available traffic")
+	}
+	slow.assigned = 60000
+	if b.choosePath(now) != nil {
+		t.Fatal("queued more than a round trip plus one receipt on the slow path")
+	}
+	slow.rate.perMS = 0
+	slow.stats.rtt.Store(int64(110 * time.Millisecond))
+	if b.choosePath(now) != nil {
+		t.Fatal("overfilled an unmeasured high-latency path")
+	}
+	fast.feedbackAt = now.Add(-3 * time.Second)
+	if b.choosePath(now) != slow {
+		t.Fatal("kept the smaller queue after losing the fast path")
+	}
+}
+
 func TestOnlyPathStillNeedsCreditAndProgress(t *testing.T) {
 	b := newBond(nil, false)
 	now := time.Now()

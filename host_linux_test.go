@@ -67,9 +67,9 @@ func TestDiscoverHost(t *testing.T) {
 	]`)
 	links, err := discoverHost()
 	want := []uplink{
-		{"wan0", "wan0", "192.0.2.3", "192.0.2.1", 2},
-		{"wan1", "wan1", "198.51.100.2", "198.51.100.1", 3},
-		{"ppp0", "ppp0", "192.0.2.7", "", 7},
+		{Name: "wan0", Device: "wan0", Source: "192.0.2.3", Gateway: "192.0.2.1", Index: 2},
+		{Name: "wan1", Device: "wan1", Source: "198.51.100.2", Gateway: "198.51.100.1", Index: 3},
+		{Name: "ppp0", Device: "ppp0", Source: "192.0.2.7", Index: 7},
 	}
 	if err != nil || !slices.Equal(links, want) {
 		t.Fatalf("discovered %v, %v", links, err)
