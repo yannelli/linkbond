@@ -225,7 +225,9 @@ function speedTable(h, rows, paths) {
       const value = row[direction]
       if (typeof value !== 'number') return h('td', [muted(h, value || '–')])
       const mbps = value * 8 / 1000000
-      return h('td', [(mbps < 0.1 ? '<0.1' : mbps.toFixed(1)) + ' Mbps',
+      const label = mbps >= 1000 ? Number((mbps / 1000).toFixed(3)) + ' Gbps' :
+        (mbps < 0.1 ? '<0.1' : mbps.toFixed(1)) + ' Mbps'
+      return h('td', [label,
         h('div', { class: 'lb-track' }, [h('div', { style: { width: 100 * value / peak + '%', background: color } })])])
     }
   }
@@ -571,7 +573,7 @@ module.exports = {
         run.message = 'Stopping after this measurement…'
       }
       const direct = selected.length === 1 ? linkName(selected[0].name) : 'each active link'
-      const budget = (22.2 * (selected.length + 1)).toFixed(1)
+      const budgetGB = 2 * (selected.length + 1)
       return h('div', { class: 'lb-rule lb-compare' }, [
         h('div', { class: 'lb-header' }, [
           paths.length > 1 ? select(h, 'linkbond-speed-device', 'Compare with LinkBond', this.speedDevice || 'all',
@@ -581,7 +583,7 @@ module.exports = {
         ]),
         h('div', { class: 'lb-note' }, this.draft ? 'Apply or cancel your changes to run a speed test.' : !ready || !selected.length ?
           'Connect LinkBond with an active link to run a speed test.' :
-          `The router tests ${direct} directly, then LinkBond in your current mode. One stream to Cloudflare, up to ${budget} MB plus tunnel overhead and extra copies.`),
+          `The router tests ${direct} directly, then LinkBond. Each path uses four concurrent streams to Cloudflare. Up to ${budgetGB} GB total, plus tunnel overhead and extra copies.`),
         h('div', { attrs: { role: 'status' }, class: { 'lb-note': !!run } }, run && run.message),
         run && run.rows && run.rows.length ? speedTable(h, run.rows, onlinePaths) : null
       ])

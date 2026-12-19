@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.10.0
+
+- Run four simultaneous HTTPS transfers for each [speed measurement](docs/operations.md#speed-test). Increase file sizes up to 50 MB per request and allow up to 1 GB per direction for connections up to 2.5 Gbps.
+- Show gigabit rates in Gbps and the maximum data use for the selected comparison before it starts.
+
 ## 1.9.0
 
 - Compare direct download and upload speeds on one or each active uplink with the live LinkBond tunnel from the [Slate 7 dashboard](README.md#how-do-i-compare-uplink-speeds). The test uses Cloudflare and keeps the current mode and priorities.

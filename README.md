@@ -23,11 +23,11 @@ For example, use hotel Wi-Fi and a phone’s cellular connection together. A sin
 | Linux client | The same Linux platforms with systemd, TUN and `iproute2`. Each connection needs a distinct IPv4 address and a default route. |
 | Linux processors | x86-64 (Intel/AMD), ARM64 and ARMv7. The installer picks the binary automatically. |
 
-We [tested LinkBond 1.9.0 on a Slate 7](CONTRIBUTING.md#speed-comparison-in-190) with Ethernet and USB tethering. Both links carried traffic, but the fastest direct connection beat the tunnel. In a lab with two 25 Mbps links, the tunnel reached 33.6 Mbps down and 43.6 Mbps up. In a separate [test with two virtual links](PERFORMANCE.md#recovery-and-compatibility), an upload and a download each continued through an 8.5-second outage on one link. The dashboard previews use example data.
+We [tested LinkBond 1.10.0 on a Slate 7](CONTRIBUTING.md#parallel-speed-tests-in-1100) with Ethernet and USB tethering. Both links carried traffic, but the fastest direct connection beat the tunnel. In a lab with two 25 Mbps links, the tunnel reached 37.5 Mbps down and 44.2 Mbps up. In a separate [test with two virtual links](PERFORMANCE.md#recovery-and-compatibility), an upload and a download each continued through an 8.5-second outage on one link. The dashboard previews use example data.
 
 ## How do I set it up?
 
-On a Mac or Linux computer, [download `linkbond-1.9.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.9.0/linkbond-1.9.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
+On a Mac or Linux computer, [download `linkbond-1.10.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.10.0/linkbond-1.10.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
 
 ```sh
 sh setup.sh
@@ -81,11 +81,11 @@ LinkBond routes public IPv4 traffic. By default, local networks, IPv6 and guest 
 
 ## How do I compare uplink speeds?
 
-On a connected Slate 7, open **Applications → LinkBond → Speed test**. Leave **Each active link** selected, or choose one uplink to compare with LinkBond. Select **Start test**. The router measures download and upload speeds directly on each selected uplink, then through the live tunnel. **Stop** finishes the current measurement and skips the rest.
+On a connected Slate 7, open **Applications → LinkBond → Speed test**. Leave **Each active link** selected, or choose one uplink to compare with LinkBond. Select **Start test**. The router opens four parallel HTTPS connections to Cloudflare to measure download and upload speeds. It tests each selected uplink directly, then the live tunnel. **Stop** finishes the current measurement and skips the rest.
 
 <p align="center"><img src="docs/assets/speed-test.png" width="860" alt="Example download and upload results for Ethernet, tethering and the combined LinkBond tunnel"></p>
 
-Compare the **LinkBond** row with your fastest direct link. Your current mode, priorities, server and other traffic affect the result. With two direct links and the tunnel, the test uses up to 66.6 MB of payload plus overhead and extra copies. [How the test measures speed](docs/operations.md#speed-test)
+Compare the **LinkBond** row with your fastest direct link. Your current mode, priorities, server and other traffic affect the result. The test adapts to the connection speed, with enough data for about three seconds at 2.5 Gbps per direction. One direct link and the tunnel can use up to **4 GB** of test data. Two direct links and the tunnel can use up to **6 GB**. Allow for overhead and extra copies. [How the test measures speed](docs/operations.md#speed-test)
 
 ## Which mode should I use?
 

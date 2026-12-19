@@ -28,8 +28,10 @@ function dashboard(t, config = fresh) {
       this.fields = {}
       this.tabs = {}
       this.panels = {}
+      this.barWidths = []
       return view.render.call(this, (tag, data, children) => {
         if (tag === 'style') return ''
+        if (data?.style?.width) this.barWidths.push(data.style.width)
         if (data?.attrs?.role === 'tab') this.tabs[children] = data
         if (data?.attrs?.role === 'tabpanel') this.panels[data.attrs.id] = data.attrs
         if (tag === 'gl-switch') this.switches[data.attrs['aria-label']] = data
@@ -302,7 +304,8 @@ function comparison(t, paths = [wan]) {
 test('speed test compares active links in order, then LinkBond, only after Start', async t => {
   const vm = comparison(t, [wan, second, { ...wan, device: 'eth2', standby: true },
     { ...wan, device: 'eth3', online: false }, { ...wan, device: 'eth4', priority: 'never' }])
-  assert.match(vm.text(), /Test connection.*Speed test.*Each active link.*Start test.*directly, then LinkBond.*Cloudflare.*66.6 MB/)
+  assert.match(vm.text(), /Test connection.*Speed test.*Each active link.*Start test.*directly, then LinkBond/)
+  assert.match(vm.text(), /Each path uses four concurrent streams to Cloudflare.*6 GB total, plus tunnel overhead and extra copies/)
   assert.equal(vm.buttons['Speed test'].attrs['aria-expanded'], 'true')
   assert.equal(vm.calls.length, 0)
   vm.reply = measured
@@ -318,10 +321,18 @@ test('speed test compares active links in order, then LinkBond, only after Start
   assert.deepEqual(vm.calls, [...phases('eth0'), ...phases('eth1'), ...phases('tunbond')])
   assert.match(vm.text(), /Test complete.*WAN 12.0 Mbps.*Second WAN 12.0 Mbps.*LinkBond 12.0 Mbps/)
   vm.actions['linkbond-speed-device']('eth1')
-  assert.match(vm.text(), /44.4 MB/)
+  assert.match(vm.text(), /Second WAN directly, then LinkBond.*4 GB/)
   assert.doesNotMatch(vm.text(), /12.0 Mbps/)
   await vm.actions['Start test']()
   assert.deepEqual(vm.calls.slice(6), [...phases('eth1'), ...phases('tunbond')])
+})
+
+test('speed bars compare Mbps and Gbps on the same scale in each direction', async t => {
+  const vm = comparison(t)
+  vm.reply = [500, 1234, 2500, 617].map(mbps => ({ ok: true, bytesPerSecond: mbps * 125000 }))
+  await vm.actions['Start test']()
+  assert.match(vm.text(), /WAN 500\.0 Mbps.*1\.234 Gbps.*LinkBond 2\.5 Gbps.*617\.0 Mbps/)
+  assert.deepEqual(vm.barWidths, ['20%', '100%', '100%', '50%'])
 })
 
 test('Stop lets only the current measurement finish while polling continues', async t => {
@@ -374,7 +385,7 @@ test('a secondary link can help the tunnel under load without restarting the com
   await new Promise(resolve => setImmediate(resolve))
   assert.match(vm.text(), /3 of 4 · LinkBond download/)
   await poll(true)
-  assert.match(vm.text(), /44.4 MB.*3 of 4/)
+  assert.match(vm.text(), /4 GB.*3 of 4/)
   finish(measured)
   await pending
   await poll(false)
