@@ -56,6 +56,7 @@ reject up '192.168.8.222; echo bad'
 reject up 192.168.8.1
 reject up 8.8.8.8
 reject down extra
+reject up '' unwanted
 (rules_dump='32080: from all lookup 254'; reject up)
 (rules_dump='100: from all lookup 32080'; reject up)
 (routes_dump='default dev eth1 proto static'; reject up)
@@ -83,6 +84,20 @@ app_dump=$(awk 'sub(/^add rule ip linkbond [^ ]+ /, "")' "$log")
 allow='iifname "br-lan" oifname "tunbond" meta nfproto ipv4 accept comment "linkbond-lan4"'
 (fw_dump="$allow # handle 42"; policy up)
 [ ! -s "$log" ]
+
+# Public UDP to the Tailscale transport must return over the bond, including after fallback.
+(
+    fw_dump="$allow # handle 42"
+    policy up '' tailscale
+    grep -Fq 'iifname != "tunbond" meta l4proto udp socket mark & 0x00ff0000 == 0x00080000 ip saddr != {' "$log"
+    grep -q '100.64.0.0/10.*192.168.0.0/16.*drop comment "linkbond-ts"' "$log"
+    app_dump=$(awk 'sub(/^add rule ip linkbond [^ ]+ /, "")' "$log")
+    policy up '' tailscale
+    [ ! -s "$log" ]
+    policy up ''
+    grep -Fxq 'delete table ip linkbond' "$log"
+    if grep -q 'linkbond-ts' "$log"; then exit 1; fi
+)
 
 # A fw4 reload loses just the acceptance rule.
 policy up

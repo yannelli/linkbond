@@ -7,9 +7,9 @@ import (
 
 func TestRepairWindow(t *testing.T) {
 	var w repairWindow
-	w.remember(1, []byte{1})
+	w.remember(1, getFrame(1))
 	for i := range len(w.items) {
-		w.remember(uint64(i+2), []byte{2})
+		w.remember(uint64(i+2), getFrame(2))
 	}
 	if w.used != len(w.items) || w.items[w.first].end != 2 {
 		t.Fatal("repair window did not evict only the oldest stripe")
@@ -24,6 +24,28 @@ func TestRepairWindow(t *testing.T) {
 			t.Fatal("retained an acknowledged packet")
 		}
 	}
+}
+
+func TestRepairWhileWriterStillOwnsPacket(t *testing.T) {
+	b, tun := makeEnd(t, false)
+	b.active = 1
+	now := time.Now()
+	src := &lane{stats: &health{}, queue: make(chan *packetFrame, 1), feedbackAt: now}
+	dst := &lane{stats: &health{tier: backup}, queue: make(chan *packetFrame, 1), feedbackAt: now}
+	src.partialReceipts.Store(true)
+	b.lanes[1], b.lanes[2] = src, dst
+	tun.in <- []byte{0x45, 0, 0, 20, 0, 1, 0, 0, 64, 17, 0, 0, 172, 31, 254, 250, 1, 1, 1, 1}
+	waitFor(t, func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(src.queue) == 1 && len(dst.queue) == 1 && b.progress == nil
+	})
+	original, retry := <-src.queue, <-dst.queue
+	original.release()
+	if retry.refs.Load() != 1 || retry.n != 20 || order.Uint16(retry.buf[:]) != dataStriped|20 {
+		t.Fatal("original writer retired the retry buffer")
+	}
+	retry.release()
 }
 
 func TestSmallStripeReceipts(t *testing.T) {
@@ -44,13 +66,13 @@ func TestRepairStrandedStripes(t *testing.T) {
 			b := newBond(nil, false)
 			now := time.Now()
 			for id := uint32(1); id <= 2; id++ {
-				b.lanes[id] = &lane{queue: make(chan []byte, 32), stats: &health{}, feedbackAt: now}
+				b.lanes[id] = &lane{queue: make(chan *packetFrame, 32), stats: &health{}, feedbackAt: now}
 			}
 			src, dst := b.lanes[1], b.lanes[2]
 			for seq := uint64(1); seq <= 16; seq++ {
-				frame := make([]byte, header+1200)
-				order.PutUint16(frame, dataStriped|1200)
-				order.PutUint64(frame[2:], seq)
+				frame := getFrame(1200)
+				order.PutUint16(frame.buf[:], dataStriped|1200)
+				order.PutUint64(frame.buf[2:], seq)
 				src.account(frame, now)
 				src.pending.remember(src.assigned, frame)
 			}
@@ -73,9 +95,10 @@ func TestRepairStrandedStripes(t *testing.T) {
 			}
 			for seq := uint64(3); seq <= 16; seq++ {
 				frame := <-dst.queue
-				if order.Uint64(frame[2:]) != seq || order.Uint16(frame) != dataStriped|1200 {
+				if order.Uint64(frame.buf[2:]) != seq || order.Uint16(frame.buf[:]) != dataStriped|1200 {
 					t.Fatal("changed sequence, order or frame type")
 				}
+				frame.release()
 			}
 			if _, err := b.feedback(2, dst, 0, dst.assigned); err != nil {
 				t.Fatal(err)

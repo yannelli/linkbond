@@ -15,7 +15,7 @@ const (
 type reorderQueue struct {
 	sync.Mutex
 	next     uint64
-	pending  map[uint64][]byte
+	pending  map[uint64]*packetFrame
 	timer    *time.Timer
 	deadline time.Time
 }
@@ -28,7 +28,10 @@ func (q *reorderQueue) reset() {
 		q.timer = nil
 	}
 	q.next = 1
-	clear(q.pending)
+	for seq, frame := range q.pending {
+		frame.release()
+		delete(q.pending, seq)
+	}
 }
 
 func (b *bond) writePacket(packet []byte) error {
@@ -45,14 +48,20 @@ func (b *bond) output(seq uint64, packet []byte, striped bool) error {
 	q := &b.reorder
 	if striped && seq > q.next {
 		if q.pending == nil {
-			q.pending = make(map[uint64][]byte)
+			q.pending = make(map[uint64]*packetFrame)
 		}
-		q.pending[seq] = slices.Clone(packet)
+		frame := getFrame(len(packet))
+		copy(frame.buf[:], packet)
+		q.pending[seq] = frame
 		if len(q.pending) >= reorderLimit {
 			return b.flushPending()
 		}
-		if q.timer == nil {
+		if len(q.pending) == 1 {
 			q.deadline = time.Now().Add(reorderWait)
+		}
+		// A short gap often closes before the next gap starts. Share the
+		// outstanding timer until it fires, even if the queue briefly empties.
+		if q.timer == nil {
 			var timer *time.Timer
 			timer = time.AfterFunc(reorderWait, func() {
 				q.Lock()
@@ -60,7 +69,9 @@ func (b *bond) output(seq uint64, packet []byte, striped bool) error {
 				if q.timer != timer {
 					return
 				}
-				if remaining := time.Until(q.deadline); remaining > 0 {
+				if len(q.pending) == 0 {
+					q.timer = nil
+				} else if remaining := time.Until(q.deadline); remaining > 0 {
 					timer.Reset(remaining)
 				} else if err := b.flushPending(); err != nil {
 					log.Print(err)
@@ -80,21 +91,26 @@ func (b *bond) output(seq uint64, packet []byte, striped bool) error {
 	}
 	advanced := seq >= q.next
 	q.next = max(q.next, seq+1)
-	for q.pending[q.next] != nil {
-		if err := b.writePacket(q.pending[q.next]); err != nil {
+	for len(q.pending) > 0 && q.pending[q.next] != nil {
+		if err := b.writePending(q.next); err != nil {
 			return err
 		}
-		delete(q.pending, q.next)
 		q.next++
 	}
-	if q.timer != nil {
-		if len(q.pending) == 0 {
-			q.timer.Stop()
-			q.timer = nil
-		} else if advanced {
-			q.deadline = time.Now().Add(reorderWait)
-		}
+	if advanced && len(q.pending) > 0 {
+		q.deadline = time.Now().Add(reorderWait)
 	}
+	return nil
+}
+
+func (b *bond) writePending(seq uint64) error {
+	q := &b.reorder
+	frame := q.pending[seq]
+	if err := b.writePacket(frame.buf[:frame.n]); err != nil {
+		return err
+	}
+	delete(q.pending, seq)
+	frame.release()
 	return nil
 }
 
@@ -110,10 +126,9 @@ func (b *bond) flushPending() error {
 	}
 	slices.Sort(seqs)
 	for _, seq := range seqs {
-		if err := b.writePacket(q.pending[seq]); err != nil {
+		if err := b.writePending(seq); err != nil {
 			return err
 		}
-		delete(q.pending, seq)
 		q.next = max(q.next, seq+1)
 	}
 	return nil

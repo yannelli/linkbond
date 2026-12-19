@@ -3,7 +3,10 @@ const test = require('node:test')
 const view = require('./view.js')
 
 const code = 'LB1-' + 'a0_-'.repeat(12)
-const fresh = { enabled: false, client: '', mode: 'redundant', profile: 'vps', paired: false, status: { state: 'off' } }
+const tailscale = 'Route Tailscale over LinkBond'
+const wireguard = 'Route GL.iNet WireGuard clients over LinkBond'
+const fresh = { enabled: false, client: '', mode: 'redundant', profile: 'vps', paired: false, status: { state: 'off' },
+  tailscale: false, wireguard: false, vpnFallback: 'wan' }
 const off = { ...fresh, paired: true, status: { state: 'off', profile: 'vps', servers: { vps: 'My server' } } }
 
 function dashboard(t, config = fresh) {
@@ -19,9 +22,15 @@ function dashboard(t, config = fresh) {
     },
     text() {
       this.actions = {}
+      this.switches = {}
+      this.fields = {}
       return view.render.call(this, (tag, data, children) => {
         if (tag === 'style') return ''
-        if (tag === 'select') this.actions[data.attrs.id] = value => data.on.change({ target: { value } })
+        if (tag === 'gl-switch') this.switches[data.attrs['aria-label']] = data
+        if (tag === 'select') {
+          this.fields[data.attrs.id] = data.attrs
+          this.actions[data.attrs.id] = value => data.on.change({ target: { value } })
+        }
         if (tag === 'gl-button') this.actions[children] = data.on.click
         const content = children === undefined ? data : children
         return Array.isArray(content) ? content.join(' ') : typeof content === 'string' ? content : ''
@@ -87,8 +96,13 @@ test('first pair waits for the server list, then enables Balanced for the select
   await vm.submit('toggle', true, vm.draft)
   assert.equal(vm.calls.length, 1)
   vm.edit({ client: ' 192.0.2.20 ' })
-  await vm.submit('toggle', true, vm.draft)
-  assert.deepEqual(vm.calls[1], { method: 'set_config', params: { client: '192.0.2.20', enabled: true, mode: 'balanced', profile: 'vps' } })
+  vm.switches[tailscale].on.input(true)
+  vm.text()
+  vm.reply = { ok: true, tailscale: true }
+  await vm.actions['Turn on LinkBond']()
+  assert.deepEqual(vm.calls[1], { method: 'set_config', params: {
+    client: '192.0.2.20', enabled: true, mode: 'balanced', profile: 'vps', tailscale: true
+  } })
   assert.match(vm.text(), /Test connection/)
 })
 
@@ -141,6 +155,98 @@ test('link edits survive polling, merge with saved links and reset to Primary', 
   assert.equal(vm.draft, null)
   assert.equal(vm.calls.length, 1)
   assert.match(vm.text(), /Uses Secondary for modems/)
+})
+
+test('VPN edits survive polling, save only changed fields and cancel independently of LAN scope', async t => {
+  const vm = dashboard(t, { ...off, client: '192.0.2.10', links: ['wan'] })
+  assert.match(vm.text(), /Router VPN clients.*Tailscale.*WireGuard.*If LinkBond disconnects/)
+  assert.equal(vm.fields['linkbond-vpn-fallback'].disabled, true)
+  const toggle = vm.switches[tailscale]
+  assert.equal(toggle.attrs.role, 'switch')
+  assert.equal(toggle.attrs['aria-checked'], 'false')
+  assert.equal(toggle.attrs.tabindex, 0)
+  let prevented = false
+  toggle.nativeOn.keydown({ key: ' ', preventDefault() { prevented = true }, currentTarget: { click: () => toggle.on.input(true) } })
+  assert.ok(prevented)
+  vm.text()
+  assert.equal(vm.fields['linkbond-vpn-fallback'].disabled, false)
+  vm.switches[tailscale].on.input(false)
+  assert.equal(vm.draft, null)
+  vm.text()
+  vm.switches[tailscale].on.input(true)
+  vm.text()
+  vm.actions['linkbond-vpn-fallback']('block')
+  vm.nextConfig = { ...vm.config, wireguard: true }
+  await vm.refresh()
+  assert.match(vm.text(), /While LinkBond is on/)
+  assert.equal(vm.switches[tailscale].attrs['aria-checked'], 'true')
+  assert.equal(vm.switches[wireguard].props.value, true)
+  vm.actions['linkbond-priority-wan']('secondary')
+  vm.text()
+  vm.reply = { ok: true, tailscale: true, vpnFallback: 'block' }
+  await vm.actions.Apply()
+  assert.deepEqual(vm.calls[0].params, { enabled: false, client: '192.0.2.10', profile: 'vps', mode: 'redundant',
+    priorities: { wan: 'secondary' }, tailscale: true, vpnFallback: 'block' })
+  assert.equal(vm.draft, null)
+  vm.text()
+  vm.switches[wireguard].on.input(false)
+  vm.text()
+  vm.actions.Cancel()
+  vm.text()
+  assert.equal(vm.switches[wireguard].props.value, true)
+  assert.equal(vm.calls.length, 1)
+  vm.switches[wireguard].on.input(false)
+  vm.text()
+  vm.reply = { ok: true, wireguard: false }
+  await vm.actions.Apply()
+  assert.deepEqual(vm.calls[1].params, { enabled: false, client: '192.0.2.10', profile: 'vps', mode: 'redundant', wireguard: false })
+  assert.match(vm.text(), /Settings saved/)
+  vm.nextConfig = { ...vm.config, wireguard: true }
+  await vm.refresh()
+  assert.doesNotMatch(vm.text(), /Settings saved/)
+})
+
+test('an older router RPC never silently accepts VPN changes', async t => {
+  const vm = dashboard(t, { ...off })
+  vm.text()
+  vm.switches[wireguard].on.input(true)
+  vm.text()
+  vm.reply = { ok: true }
+  await vm.actions.Apply()
+  assert.match(vm.text(), /VPN settings were not saved.*Update LinkBond/)
+  assert.equal(vm.config.wireguard, false)
+  assert.equal(vm.switches[wireguard].props.value, true)
+  vm.nextConfig = { ...off, tailscale: undefined, wireguard: undefined, vpnFallback: undefined }
+  await vm.refresh()
+  assert.match(vm.text(), /Update LinkBond/)
+  assert.equal(vm.switches[wireguard], undefined)
+  await vm.actions.Apply()
+  assert.equal(vm.calls.length, 1)
+  vm.actions.Cancel()
+  vm.actions['linkbond-mode']('bonded')
+  vm.text()
+  await vm.actions.Apply()
+  assert.deepEqual(vm.calls[1].params, { enabled: false, client: '', profile: 'vps', mode: 'bonded' })
+})
+
+test('polling changed VPN settings clears stale and pending connection tests', async t => {
+  const vm = dashboard(t, { ...off, enabled: true, tailscale: true, status: { ...off.status, state: 'single', mode: 'redundant' } })
+  let finish
+  vm.reply = new Promise(resolve => { finish = resolve })
+  const pending = vm.submit('test', true, vm.config)
+  vm.text()
+  assert.equal(vm.switches[wireguard].attrs['aria-disabled'], 'true')
+  assert.equal(vm.switches[wireguard].attrs.tabindex, -1)
+  assert.equal(vm.fields['linkbond-vpn-fallback'].disabled, true)
+  vm.nextConfig = { ...vm.config, vpnFallback: 'block' }
+  await vm.refresh()
+  finish({ ok: true, message: 'Success' })
+  await pending
+  assert.equal(vm.result, '')
+  vm.result = 'Test passed.'
+  vm.nextConfig = { ...vm.config, tailscale: false }
+  await vm.refresh()
+  assert.equal(vm.result, '')
 })
 
 test('single link status distinguishes standby, Never and path errors', t => {

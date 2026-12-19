@@ -82,7 +82,7 @@ func waitFor(t *testing.T, done func() bool) {
 
 func TestFilteredPacketDoesNotCreateSequenceGap(t *testing.T) {
 	b, tun := makeEnd(t, false)
-	l := &lane{queue: make(chan []byte, 2), stats: &health{}, feedbackAt: time.Now()}
+	l := &lane{queue: make(chan *packetFrame, 2), stats: &health{}, feedbackAt: time.Now()}
 	b.lanes[1] = l
 	b.active = 1
 	packet := []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 172, 31, 254, 250, 224, 0, 0, 251}
@@ -91,7 +91,8 @@ func TestFilteredPacketDoesNotCreateSequenceGap(t *testing.T) {
 	tun.in <- packet
 	select {
 	case frame := <-l.queue:
-		if !bytes.Equal(frame[header:], packet) || order.Uint64(frame[2:]) != 1 {
+		defer frame.release()
+		if !bytes.Equal(frame.bytes()[header:], packet) || order.Uint64(frame.buf[2:]) != 1 {
 			t.Fatal("unroutable packet consumed the first sequence number")
 		}
 	case <-time.After(time.Second):
@@ -101,14 +102,15 @@ func TestFilteredPacketDoesNotCreateSequenceGap(t *testing.T) {
 
 func TestBusyAndStalledPaths(t *testing.T) {
 	b, tun := makeEnd(t, false)
-	fast := &lane{queue: make(chan []byte, 2), stats: &health{}}
-	slow := &lane{queue: make(chan []byte, 2), stats: &health{}}
+	fast := &lane{queue: make(chan *packetFrame, 2), stats: &health{}}
+	slow := &lane{queue: make(chan *packetFrame, 2), stats: &health{}}
 	b.lanes[1], b.lanes[2] = fast, slow
 	send := func() {
 		t.Helper()
 		tun.in <- []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 172, 31, 254, 250, 1, 1, 1, 1}
 		select {
-		case <-fast.queue:
+		case frame := <-fast.queue:
+			frame.release()
 		case <-time.After(time.Second):
 			t.Fatal("fast path blocked")
 		}
@@ -116,7 +118,7 @@ func TestBusyAndStalledPaths(t *testing.T) {
 	send()
 	send()
 	send()
-	<-slow.queue
+	(<-slow.queue).release()
 	waitFor(t, func() bool { return len(slow.queue) == 2 })
 	if slow.stats.drops.Load() != 0 {
 		t.Fatal("dropped a copy while the busy path was draining")
@@ -124,11 +126,13 @@ func TestBusyAndStalledPaths(t *testing.T) {
 	send()
 	send()
 	waitFor(t, func() bool { return slow.stats.drops.Load() == 2 })
-	<-slow.queue
-	<-slow.queue
+	(<-slow.queue).release()
+	(<-slow.queue).release()
 	send()
 	waitFor(t, func() bool { return len(slow.queue) == 1 })
-	if seq := order.Uint64((<-slow.queue)[2:header]); seq != 6 {
+	frame := <-slow.queue
+	defer frame.release()
+	if seq := order.Uint64(frame.buf[2:header]); seq != 6 {
 		t.Fatalf("expected the latest copy after recovery, got %d", seq)
 	}
 }
@@ -251,6 +255,49 @@ func TestLiveModeChange(t *testing.T) {
 	waitFor(t, func() bool { active, pending := client.requestMode(false); return !active && !pending })
 	exchange(14)
 	waitFor(t, func() bool { return client.duplicates.Load() == 2 && server.duplicates.Load() == 2 })
+}
+
+func TestCombinedReceipt(t *testing.T) {
+	cc, sc := pair(t)
+	a, z := net.Pipe()
+	defer a.Close()
+	defer z.Close()
+	client := tls.Client(a, cc)
+	client.SetDeadline(time.Now().Add(2 * time.Second))
+	l := &lane{conn: tls.Server(z, sc), stats: &health{}, queue: make(chan *packetFrame, 2), receipt: make(chan struct{}, 1)}
+	l.received.Store(receiptBytes)
+	l.receipt <- struct{}{}
+	frame := getFrame(20)
+	order.PutUint16(frame.buf[:], dataStriped|20)
+	order.PutUint64(frame.buf[2:], 7)
+	l.queue <- frame
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	b := newBond(new(bytes.Buffer), true)
+	b.attach(1, [16]byte{1}, l)
+	go b.writer(ctx, l, time.Now())
+	var buf [recordSize]byte
+	n, err := client.Read(buf[:])
+	if err != nil || n != 2*header+20 || order.Uint16(buf[:]) != ackFrame || order.Uint64(buf[2:]) != receiptBytes ||
+		order.Uint16(buf[header:]) != dataStriped|20 || order.Uint64(buf[header+2:]) != 7 {
+		t.Fatalf("expected a receipt and data together, got %d bytes, %v", n, err)
+	}
+	packet := []byte{0x45, 0, 0, 20, 0, 1, 0, 0, 64, 17, 0, 0, 172, 31, 254, 250, 1, 1, 1, 1}
+	if err := b.deliver(1, l, 1, packet, true); err != nil {
+		t.Fatal(err)
+	}
+	n, err = client.Read(buf[:])
+	if err != nil || n != header || order.Uint16(buf[:]) != ackFrame || order.Uint64(buf[2:]) != receiptBytes+20 {
+		t.Fatalf("missing partial receipt, got %d bytes, %v", n, err)
+	}
+	if l.stats.tx.Load() != 20 {
+		t.Fatal("receipt or header counted as payload")
+	}
+	waitFor(t, func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.progress == nil
+	})
 }
 
 func TestRejectUnpairedClient(t *testing.T) {

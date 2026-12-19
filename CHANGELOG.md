@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.7.0
+
+- Reduce idle router CPU use by checking routes and firewall rules after network changes, with a periodic check for missed events.
+- Reuse packet buffers and reorder timers, skip path comparisons on a single WAN and send due receipts with queued data. Stop checking for receipts and retries at idle. Existing servers use the same frames.
+- Build with a Go CPU profile from a two-WAN Linux lab. [Performance checks](PERFORMANCE.md)
+
+## 1.6.0
+
+- Route Tailscale and GL.iNet WireGuard clients on the Slate 7 over LinkBond. Select either client or both. Both options start off.
+- Choose normal WAN fallback or block the selected VPNs’ public connections during a bond outage. [Router VPN settings](docs/operations.md#router-vpn-clients)
+
 ## 1.5.0
 
 - Set each link to Primary, Automatic, Secondary, Backup or Never from the Slate 7 dashboard or Linux client menu. Primary preserves the existing default.

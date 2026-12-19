@@ -9,7 +9,7 @@ func TestPrioritySelection(t *testing.T) {
 	now := time.Now()
 	b := newBond(nil, false)
 	for i, tier := range []linkTier{primary, secondary, backup} {
-		l := &lane{stats: &health{tier: tier}, queue: make(chan []byte, 4), feedbackAt: now}
+		l := &lane{stats: &health{tier: tier}, queue: make(chan *packetFrame, 4), feedbackAt: now}
 		l.stats.rtt.Store(int64(20-i*9) * int64(time.Millisecond))
 		b.lanes[uint32(i+1)] = l
 	}
@@ -48,17 +48,18 @@ func TestPriorityRepair(t *testing.T) {
 	b := newBond(nil, true)
 	now := time.Now()
 	for i, tier := range []linkTier{primary, secondary, backup} {
-		l := &lane{stats: &health{tier: tier}, queue: make(chan []byte, 2), feedbackAt: now}
+		l := &lane{stats: &health{tier: tier}, queue: make(chan *packetFrame, 2), feedbackAt: now}
 		b.lanes[uint32(i+1)] = l
 	}
 	failed, help, reserve := b.lanes[1], b.lanes[2], b.lanes[3]
 	help.stats.rtt.Store(int64(50 * time.Millisecond))
 	failed.progressAt = now
-	failed.pending.remember(100, make([]byte, header+100))
+	failed.pending.remember(100, getFrame(100))
 	b.detach(1, failed)
 	if len(help.queue) != 1 || len(reserve.queue) != 0 {
 		t.Fatal("repair bypassed secondary for a faster backup")
 	}
+	(<-help.queue).release()
 }
 
 func TestLivePrioritiesBothDirections(t *testing.T) {

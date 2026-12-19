@@ -11,6 +11,9 @@ const priorityHelp = {
   backup: 'Takes over only when no Primary or Secondary link works.',
   never: 'LinkBond skips this link and sends no heartbeats.'
 }
+const vpnFallbacks = { wan: 'Use normal WAN', block: 'Block selected VPNs' }
+const vpnSaveError = 'VPN settings were not saved. Update LinkBond on the router and reload this page.'
+const savedNotice = 'Settings saved.'
 const linkNames = Object.assign(Object.create(null), { wan: 'WAN', secondwan: 'Second WAN', wwan: 'Wi-Fi repeater', tethering: 'Tethering' })
 const linkName = name => linkNames[name] || name
 const online = ['single', 'redundant', 'bonded']
@@ -25,6 +28,8 @@ const css = `
 .lb .lb-split { display:flex; gap:24px 36px; flex-wrap:wrap }
 .lb .lb-split > * { flex:1 1 300px; min-width:0 }
 .lb .lb-split > .lb-chart { flex:1.65 1 390px }
+.lb .lb-vpns .lb-header { min-height:36px; flex-wrap:nowrap }
+.lb .lb-vpns .lb-row { flex-shrink:0 }
 .lb .lb-rule { border-top:1px solid var(--divider); padding-top:16px; margin-top:16px }
 .lb .lb-gap { margin-top:16px }
 .lb .lb-note { margin-top:5px; color:var(--text-weak) }
@@ -57,7 +62,7 @@ const css = `
   .lb .lb-title { font-size:16px }
   .lb .lb-large { font-size:18px }
   .lb .lb-speed { font-size:20px }
-  .lb .lb-button, .lb .lb-field .el-input__inner { min-height:44px }
+  .lb .lb-button, .lb .lb-field .el-input__inner, .lb .lb-vpns .lb-header { min-height:44px }
   .lb .lb-field .el-input__inner { font-size:16px }
   .lb .lb-steps { align-items:flex-start; gap:4px; font-size:13px }
   .lb .lb-steps li { flex:1; flex-direction:column; text-align:center; gap:6px }
@@ -69,7 +74,18 @@ const css = `
 
 function saved(config) {
   const { client, mode, profile } = config
-  return { single: !!client, client, mode, profile, priorityChanges: null }
+  return { single: !!client, client, mode, profile, priorityChanges: null, vpnChanges: null }
+}
+
+function supportsVPN(config) {
+  return typeof config.tailscale === 'boolean' && typeof config.wireguard === 'boolean' &&
+    (config.vpnFallback === 'wan' || config.vpnFallback === 'block')
+}
+
+function changedFields(edits, name, value, current) {
+  const changes = { ...edits, [name]: value }
+  if (value === current) delete changes[name]
+  return Object.keys(changes).length ? changes : null
 }
 
 function samePriorities(a = {}, b = {}) {
@@ -100,6 +116,19 @@ function button(h, label, click, disabled, primary, loading) {
   return h('gl-button', {
     class: 'lb-button', props: { type: primary ? 'primary' : 'default', disabled, loading }, on: { click }
   }, label)
+}
+
+function switchControl(h, label, value, change, disabled) {
+  return h('div', { class: 'lb-row' }, [value ? 'On' : 'Off', h('gl-switch', {
+    props: { size: 'small', value, disabled },
+    attrs: { role: 'switch', 'aria-label': label, 'aria-checked': String(value), 'aria-disabled': String(disabled), tabindex: disabled ? -1 : 0 },
+    on: { input: change }, nativeOn: { keydown: event => {
+      if (!disabled && (event.key === ' ' || event.key === 'Enter')) {
+        event.preventDefault()
+        if (!event.repeat) event.currentTarget.click()
+      }
+    } }
+  })])
 }
 
 function field(h, id, label, input, note) {
@@ -176,9 +205,11 @@ module.exports = {
           this.history = this.history.filter(p => p.at >= s.updated - 60 && p.at < s.updated)
           this.history.push({ at: s.updated, rx: s.rxRate, tx: s.txRate })
         }
+        const vpnChanged = config.tailscale !== old.tailscale || config.wireguard !== old.wireguard || config.vpnFallback !== old.vpnFallback
+        if (vpnChanged && this.notice === savedNotice) this.notice = ''
         if (!sameSession || s.state !== previous.state || config.enabled !== old.enabled ||
             config.profile !== old.profile || config.client !== old.client || config.mode !== old.mode ||
-            !samePriorities(config.priorities, old.priorities)) {
+            vpnChanged || !samePriorities(config.priorities, old.priorities)) {
           this.invalidateResult()
         }
         if (this.waiting && config.paired && s.servers && typeof s.servers[this.waiting] === 'string') {
@@ -255,7 +286,11 @@ module.exports = {
       if (!this.config || this.unavailable || this.pending) return
       const testing = action === 'test'
       const client = settings.single ? settings.client.trim() : ''
-      const changes = { enabled, client, mode: settings.mode }
+      if (settings.vpnChanges && !supportsVPN(this.config)) {
+        this.notice = vpnSaveError
+        return
+      }
+      const changes = { enabled, client, mode: settings.mode, ...settings.vpnChanges }
       if (action === 'apply' || enabled) changes.profile = settings.profile
       if (settings.priorityChanges) {
         changes.priorities = { ...this.config.priorities }
@@ -280,11 +315,13 @@ module.exports = {
         if (testing) {
           this.result = (result.ok ? 'Test passed. ' : 'Test failed. ') + result.message
           if (result.ok) this.setup = false
+        } else if (result.ok && settings.vpnChanges && Object.keys(settings.vpnChanges).some(key => result[key] !== changes[key])) {
+          this.notice = vpnSaveError
         } else if (result.ok) {
           Object.assign(this.config, changes)
           this.draft = null
           if (!enabled) this.setup = false
-          if (action === 'apply') this.notice = 'Settings saved.'
+          if (action === 'apply') this.notice = savedNotice
         } else {
           this.notice = result.error || 'Could not save the settings.'
         }
@@ -343,12 +380,12 @@ module.exports = {
       }
       const messages = {
         off: 'Devices use their usual internet connection. Turn on LinkBond to connect.',
-        connecting: s.message || 'Devices use their usual connection. Check your internet connections and the server.',
+        connecting: s.message || 'Check your internet connections and the server.',
         single: 'LinkBond is using one connection.',
         redundant: mode === 'balanced' ? 'Balanced switched to Redundant mode to send copies over each active link.' : 'Redundant mode sends a copy over each active link.',
         bonded: mode === 'balanced' ? 'Balanced is using Bonded mode to share traffic.' : 'Bonded mode shares traffic across your internet connections.',
         switching: 'Waiting for the server to confirm the change.',
-        reconnecting: 'Devices use their usual connection until the server responds.'
+        reconnecting: 'Waiting for the selected server to respond.'
       }
       const busy = !!this.pending
       const disabled = busy || (!enabled && (!selected || !!setupError))
@@ -364,16 +401,7 @@ module.exports = {
           h('div', { class: 'lb-row lb-actions' }, [
             enabled ? button(h, 'Test connection', () => this.submit('test', true, settings),
               busy || !connected || !selected || !!this.draft, this.setup, this.pending === 'test') : null,
-            h('div', { class: 'lb-row' }, [enabled ? 'On' : 'Off', h('gl-switch', {
-              props: { size: 'small', value: enabled, disabled },
-              attrs: { role: 'switch', 'aria-label': 'Enable LinkBond', 'aria-checked': String(enabled), 'aria-disabled': String(disabled), tabindex: disabled ? -1 : 0 },
-              on: { input: toggle }, nativeOn: { keydown: event => {
-                if (!disabled && (event.key === ' ' || event.key === 'Enter')) {
-                  event.preventDefault()
-                  if (!event.repeat) event.currentTarget.click()
-                }
-              } }
-            })])
+            switchControl(h, 'Enable LinkBond', enabled, toggle, disabled)
           ])
         ]),
         h('div', { attrs: { role: 'status' }, class: { 'lb-alert': !!this.result } }, this.result),
@@ -390,18 +418,39 @@ module.exports = {
       for (const name of Object.keys(selected)) names.add(name)
       if (!names.size) return null
       const change = (name, value) => {
-        const updates = { ...edits, [name]: value }
-        if (value === (current[name] || 'primary')) delete updates[name]
-        this.edit({ priorityChanges: Object.keys(updates).length ? updates : null })
+        this.edit({ priorityChanges: changedFields(edits, name, value, current[name] || 'primary') })
       }
       return h('div', { class: 'lb-rule' }, [
         h('h3', { class: 'lb-title' }, 'Link priorities'),
-        h('div', { class: 'lb-note' }, 'Standby links still send heartbeats. If the tunnel goes down, the router can use any link.'),
+        h('div', { class: 'lb-note' }, 'Standby links still send heartbeats. Normal WAN traffic can use any link.'),
         h('div', { class: 'lb-grid lb-gap' }, [...names].map(name => {
           const value = selected[name] || 'primary'
           return select(h, 'linkbond-priority-' + name, linkName(name), value, priorities,
             priority => change(name, priority), disabled, priorityHelp[value])
         }))
+      ])
+    },
+    vpnFields(h, edits, disabled) {
+      const title = h('h3', { class: 'lb-title' }, 'Router VPN clients')
+      if (!supportsVPN(this.config)) {
+        return h('div', { class: 'lb-rule' }, [title, this.notice === vpnSaveError ? null :
+          h('div', { class: 'lb-note' }, 'Update LinkBond on the router to change VPN settings.')])
+      }
+      const values = { ...this.config, ...edits }
+      const change = (name, value) => this.edit({ vpnChanges: changedFields(edits, name, value, this.config[name]) })
+      const client = (name, label) => h('div', { class: 'lb-header' }, [h('strong', label),
+        switchControl(h, 'Route ' + label + ' over LinkBond', values[name], value => change(name, value), disabled)
+      ])
+      const selected = values.tailscale || values.wireguard
+      return h('div', { class: 'lb-rule' }, [
+        title,
+        h('div', { class: 'lb-note' }, 'Use LinkBond for public IPv4 regardless of the Devices setting. Local and private routes stay the same.'),
+        h('div', { class: 'lb-split lb-gap' }, [
+          h('div', { class: 'lb-vpns' }, [client('tailscale', 'Tailscale'), client('wireguard', 'GL.iNet WireGuard clients')]),
+          select(h, 'linkbond-vpn-fallback', 'If LinkBond disconnects', values.vpnFallback, vpnFallbacks,
+            value => change('vpnFallback', value), disabled || !selected, selected && values.vpnFallback === 'block' ?
+              'While LinkBond is on, block public IPv4 for these VPNs until it reconnects and public IPv6 at all times.' : null)
+        ])
       ])
     },
     settingsForm(h, settings, servers, selected, heading) {
@@ -427,7 +476,7 @@ module.exports = {
             selected ? servers : { '': 'Choose a server', ...servers }, profile => this.edit({ profile }), busy, help),
           select(h, 'linkbond-mode', 'Bonding mode', settings.mode, modes, mode => this.edit({ mode }), busy, modeHelp[settings.mode]),
           select(h, 'linkbond-scope', 'Devices', settings.single ? 'one' : 'all', { all: 'All main LAN devices', one: 'One main LAN device' },
-            value => this.edit({ single: value === 'one', client: '', manual: false }), busy, 'Only public IPv4 traffic from the main network uses LinkBond.')
+            value => this.edit({ single: value === 'one', client: '', manual: false }), busy, 'Route public IPv4 traffic from these devices through LinkBond.')
         ]),
         settings.single ? h('div', { class: 'lb-grid lb-gap' }, [
           list.length ? select(h, 'linkbond-device', 'Device', manual ? 'manual' : settings.client,
@@ -440,6 +489,7 @@ module.exports = {
           h('div', { class: 'lb-note', style: { alignSelf: 'center' } }, 'Reserve the device’s IPv4 address in LAN settings so this rule stays with it.')
         ]) : null,
         this.priorityFields(h, settings.priorityChanges, busy),
+        this.vpnFields(h, settings.vpnChanges, busy),
         this.waiting ? h('div', { class: 'lb-gap', attrs: { role: 'status' } }, 'Paired. Waiting for the router to load the new server…') : null,
         h('div', { attrs: { role: 'status' }, class: { 'lb-alert': !!this.notice } }, this.notice),
         start || this.draft ? h('div', { class: 'lb-row lb-rule' }, [

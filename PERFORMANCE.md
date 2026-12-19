@@ -1,4 +1,76 @@
-# LinkBond 1.3 performance checks
+# LinkBond performance checks
+
+## CPU use in 1.7
+
+December 18, 2026. These tests compare local 1.6.0 and 1.7.0 ARM64 builds in two Debian 13 VMs. Each VM had two virtual CPUs and ran Linux 6.12.111. The endpoints and traffic generators shared the CPUs. These measurements do not predict the speed of a Slate 7, a physical WAN or a VPS.
+
+We recorded each LinkBond process’s user and system time, including child processes it waited for (`/proc/PID/stat`, fields 14 to 17, 100 ticks per second). We divided that time by the decimal GB delivered to the TCP receiver. Lower is better. We measured the whole transfer without subtracting baseline CPU use. The counters exclude separate processes such as iperf3 and Tailscale. Both endpoints used TLS and MPTCP. We used the [Go build profile](CONTRIBUTING.md#go-build-profile) for 1.7. The measured builds had no profiling code.
+
+### Idle router
+
+The router VM used one virtual WAN, real Linux routing and nftables, and simulated GL.iNet settings and Multi-WAN status. Both samples included a periodic routing check. There were no test transfers or pings during the idle samples.
+
+| Router configuration | Time | 1.6, % of one core | 1.7, % of one core | CPU ticks, 1.6 to 1.7 |
+| --- | ---: | ---: | ---: | ---: |
+| No VPN clients | 34 s | 0.618% | 0.059% | 21 to 2 |
+| WireGuard and Tailscale connected | 32 s | 0.906% | 0.437% | 29 to 14 |
+
+The router skips full routing checks between [network changes and periodic checks](docs/operations.md#routing-scope). A single timer handles short delivery receipts and checks for stalled packets while the bond has work pending. Previously every writer woke up 50 times per second even at idle. One tick is about 0.03 percentage points in these samples.
+
+### Linux client and server
+
+The other VM ran both peers in separate network namespaces. Each virtual WAN ran at 120 Mbps with 4 ms of added delay each way, except for the uncapped test with no added delay. We disabled TSO, GSO and GRO on both ends. We ran three six-second iperf3 transfers per direction with one TCP stream in Bonded mode and measured tunnel ping every 100 ms. The table shows medians of the individual trials, 1.6 to 1.7. Each combined CPU figure adds both ends before taking the median.
+
+| WANs | Flow | Mbps | Client s/GB | Server s/GB | Combined s/GB | Loaded p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| One, uncapped | Upload | 3,486 → 4,775 | 1.79 → 1.18 | 1.47 → 1.16 | 3.26 → 2.33 | 2.21 → 1.61 |
+| One, uncapped | Download | 3,388 → 4,397 | 1.53 → 1.25 | 1.81 → 1.28 | 3.35 → 2.53 | 1.90 → 1.45 |
+| One, capped | Upload | 105.9 → 106.0 | 4.99 → 4.49 | 5.37 → 4.99 | 10.36 → 9.60 | 65.5 → 63.8 |
+| One, capped | Download | 105.7 → 106.1 | 6.05 → 5.15 | 5.30 → 4.15 | 11.35 → 9.19 | 66.3 → 65.0 |
+| Two, capped | Upload | 209.1 → 208.0 | 3.68 → 4.20 | 3.93 → 4.64 | 7.61 → 8.84 | 42.5 → 40.5 |
+| Two, capped | Download | 211.3 → 208.8 | 4.11 → 3.87 | 3.42 → 3.23 | 7.53 → 7.10 | 41.0 → 41.3 |
+
+The uncapped VM used about 80% of its available CPU. Median combined CPU per GB fell 28% on upload and 24% on download. Dividing total CPU seconds by all delivered bytes gave smaller reductions of 22% and 19%. TCP retransmissions increased from 101 to 127 per GB on upload and from 77 to 98 per GB on download. These matched the TUN transmit queue drops in those runs. All pings returned during the six-second trials.
+
+The short capped trials varied. One 1.6 single-WAN download ran at 55 Mbps. Two-WAN upload CPU rose 16% by median, but dividing total time by all delivered bytes gave 9.31 to 8.62 s/GB. Two-WAN download showed the opposite pattern, with an aggregate of 7.72 to 8.60 s/GB.
+
+### Longer two-WAN comparison
+
+We repeated the two-WAN tests with 15-second transfers in each direction, twice per build. The first series ran in the order 1.6, 1.7, 1.7, 1.6 while the VPN VM was also testing. After shutting down that VM we reversed the order. The table uses both endpoints’ total CPU seconds divided by all GB delivered in each series. Throughput is the mean across uploads and downloads.
+
+| Host conditions | Mbps, 1.6 to 1.7 | Upload s/GB | Download s/GB | Overall s/GB | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Concurrent VPN lab | 212.2 → 211.0 | 9.39 → 14.13 | 12.17 → 14.60 | 10.78 → 14.36 | +33% |
+| Only the transport VM | 212.8 → 212.7 | 8.76 → 8.85 | 10.62 → 8.45 | 9.69 → 8.65 | −11% |
+
+The slowdown did not repeat in isolation. Both host load and run order changed, so these tests cannot identify the cause or establish a consistent two-WAN CPU gain. The isolated 1.7 series had 252 TCP retries versus 190 on 1.6, with no ping losses. Check both physical WANs before relying on a CPU improvement under load.
+
+### Router VPNs
+
+The router VM ran Linux WireGuard at MTU 1312 and Tailscale 1.92.5 with a private Headscale server. Both VPNs were selected. We ran three seven-second transfers per direction over each VPN separately. The peer reported the LinkBond server’s address for both direct UDP connections. The table shows medians, 1.6 to 1.7. The 100 Mbps limit applied to iperf3 traffic.
+
+| VPN | Flow | Mbps | Router s/GB | Server s/GB | Combined s/GB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| WireGuard, capped | Upload | 100 → 100 | 5.14 → 2.51 | 5.37 → 3.31 | 10.51 → 5.82 |
+| WireGuard, capped | Download | 100 → 100 | 4.91 → 2.63 | 4.00 → 2.06 | 8.91 → 4.68 |
+| Tailscale, capped | Upload | 100 → 100 | 3.20 → 2.40 | 3.08 → 2.97 | 6.28 → 5.37 |
+| Tailscale, capped | Download | 100 → 100 | 3.54 → 2.86 | 2.97 → 2.40 | 6.51 → 5.25 |
+| WireGuard, uncapped | Upload | 1,090 → 1,473 | 2.52 → 1.50 | 3.10 → 2.29 | 5.62 → 3.79 |
+| WireGuard, uncapped | Download | 1,296 → 1,480 | 2.37 → 2.08 | 2.06 → 1.56 | 4.43 → 3.64 |
+| Tailscale, uncapped | Upload | 962 → 1,057 | 2.24 → 1.59 | 2.29 → 2.09 | 4.54 → 3.67 |
+| Tailscale, uncapped | Download | 952 → 942 | 2.27 → 2.27 | 2.25 → 1.92 | 4.51 → 4.18 |
+
+All 3,305 VPN pings returned. There were no TUN drops at 100 Mbps. Uncapped Tailscale download had 406 TCP retries across the 1.6 trials and 1,019 on 1.7. The first uncapped VPN trial was slower on 1.7 in all four cases. Later trials changed the medians substantially. The host ran both VMs during part of the comparison, and the short trials varied too much to predict hardware gains.
+
+### Recovery and compatibility
+
+On two 30 Mbps virtual WANs, we dropped all packets on one link in both directions for 8.5 seconds. Each 80 MiB TCP transfer continued on the other WAN and used both after recovery. The longest gap between reads was 232 ms up and 228 ms down on 1.7, compared with about 228 ms each way on 1.6. All SHA-256 digests matched. We also verified [mixed versions and router policy recovery](CONTRIBUTING.md#transport-and-routing-checks-for-17).
+
+### Packet processing
+
+A separate in-memory benchmark on an Apple M5 used Go 1.27.3 and five samples per case. Sending a 1,380-byte packet on one path took a median 344 ns in 1.6 and 131 ns in 1.7. The benchmark reported 1,408 allocated bytes per send in 1.6 and zero after warmup in 1.7. Processing a reversed pair of full-size packets went from four allocations to zero. These checks exclude kernel and TLS costs. Go can discard pooled buffers and allocate new ones.
+
+## LinkBond 1.3
 
 December 18, 2026. Version 1.3 improved throughput and reduced latency on the tested router. It also recovered faster when one simulated WAN stopped carrying traffic. Plain Linux MPTCP delivered more data on healthy mismatched paths.
 

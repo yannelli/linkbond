@@ -6,7 +6,7 @@ import "time"
 // when moving an unconfirmed packet to another stream so the first copy wins.
 type stripeRecord struct {
 	end   uint64
-	frame []byte
+	frame *packetFrame
 }
 
 type repairWindow struct {
@@ -15,12 +15,19 @@ type repairWindow struct {
 }
 
 func (w *repairWindow) pop() {
+	w.items[w.first].frame.release()
 	w.items[w.first] = stripeRecord{}
 	w.first = (w.first + 1) % len(w.items)
 	w.used--
 }
 
-func (w *repairWindow) remember(end uint64, frame []byte) {
+func (w *repairWindow) clear() {
+	for w.used > 0 {
+		w.pop()
+	}
+}
+
+func (w *repairWindow) remember(end uint64, frame *packetFrame) {
 	if w.items == nil {
 		w.items = make([]stripeRecord, 512)
 	}
@@ -50,16 +57,36 @@ func (l *lane) stuck(now time.Time) bool {
 	return now.Sub(l.progressAt) > limit
 }
 
-// All writers check progress so a blocked socket cannot block its own recovery.
+const progressInterval = 20 * time.Millisecond
+
+// One timer per active bond keeps retries independent of blocked writers.
+// Start it under b.mu so the last idle tick cannot miss a new stripe.
+func (b *bond) watchProgress() {
+	if b.progress == nil {
+		b.progress = time.AfterFunc(progressInterval, func() { b.checkProgress(time.Now()) })
+	}
+}
+
 func (b *bond) checkProgress(now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.lanes) < 2 {
-		return
-	}
+	active := false
 	for _, l := range b.lanes {
+		if l.receiptDue {
+			l.notifyReceipt()
+			l.receiptDue = false
+			active = true
+		}
 		if l.pending.used > 0 && l.stuck(now) {
 			b.repair(l, now)
+		}
+		active = active || l.pending.used > 0
+	}
+	if b.progress != nil {
+		if active {
+			b.progress.Reset(progressInterval)
+		} else {
+			b.progress = nil
 		}
 	}
 }
@@ -70,7 +97,7 @@ func (b *bond) repair(from *lane, now time.Time) {
 		return
 	}
 	if now.Sub(from.progressAt) > 2*time.Second {
-		from.pending = repairWindow{}
+		from.pending.clear()
 		return
 	}
 	var target *lane
@@ -92,12 +119,13 @@ func (b *bond) repair(from *lane, now time.Time) {
 	for w.used > 0 {
 		frame := w.items[w.first].frame
 		select {
-		case target.queue <- frame:
+		case target.queue <- frame.retain():
 			// A delayed receipt can arrive before the next probe reflects the slowdown.
 			from.resumeAt = now.Add(2 * time.Second)
 			target.account(frame, now)
 			w.pop()
 		default:
+			frame.release()
 			return
 		}
 	}

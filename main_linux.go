@@ -13,7 +13,7 @@ import (
 	"syscall"
 )
 
-const version = "1.5.0"
+const version = "1.7.0"
 
 func serve(ctx context.Context) error {
 	dir := os.Getenv("CREDENTIALS_DIRECTORY")
@@ -82,6 +82,8 @@ func run(ctx context.Context) error {
 		return showStatus()
 	case "router-pair":
 		return routerPair(ctx)
+	case "router-vpn-cleanup":
+		return (routerVPN{}).sync(false)
 	case "client-cleanup":
 		address, err := os.ReadFile(configDir + "/server")
 		if err != nil {

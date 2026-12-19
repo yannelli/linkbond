@@ -98,6 +98,7 @@ type settings struct {
 	mode       string
 	profile    string
 	priorities map[string]string
+	vpn        routerVPN
 }
 
 func readSettings(host bool) (settings, error) {
@@ -130,6 +131,15 @@ func readSettings(host bool) (settings, error) {
 			s.mode = v
 		case "linkbond.main.profile":
 			s.profile = v
+		case "linkbond.main.tailscale":
+			s.vpn.tailscale = v == "1"
+		case "linkbond.main.wireguard":
+			s.vpn.wireguard = v == "1"
+		case "linkbond.main.vpn_fallback":
+			if v != "wan" && v != "block" {
+				return s, errors.New("choose a valid router VPN fallback")
+			}
+			s.vpn.block = v == "block"
 		case "linkbond.main.priorities":
 			s.priorities, err = parsePriorities(v)
 			if err != nil {
@@ -140,8 +150,8 @@ func readSettings(host bool) (settings, error) {
 	return s, nil
 }
 
-func discover(host bool) ([]uplink, string, error) {
-	if host {
+func (s settings) discover(w *routerWatch) ([]uplink, string, error) {
+	if s.host {
 		links, err := discoverHost()
 		return links, "", err
 	}
@@ -157,21 +167,16 @@ func discover(host bool) ([]uplink, string, error) {
 		if dev.Flags&net.FlagUp == 0 {
 			continue
 		}
-		if strings.HasPrefix(dev.Name, "wgclient") || strings.HasPrefix(dev.Name, "ovpnclient") {
-			return nil, "Turn off the native VPN client to resume LinkBond.", nil
+		if reason := s.vpn.pauseReason(dev.Name); reason != "" {
+			return nil, reason, nil
+		}
+		if strings.HasPrefix(dev.Name, "wgclient") || dev.Name == "tailscale0" || dev.Name == tunnel {
+			continue
 		}
 		active[dev.Name] = dev.Index
 	}
-	data, err := os.ReadFile("/proc/gl-kmwan/status")
-	if err != nil {
-		return nil, "", err
-	}
-	names := make(map[string]string)
-	for _, line := range strings.Split(string(data), "\n") {
-		parts := strings.Fields(line)
-		if len(parts) >= 5 && active[parts[1]] != 0 {
-			names[parts[1]] = parts[0]
-		}
+	if w.wanErr != nil {
+		return nil, "", w.wanErr
 	}
 	raw, err := command("ip", "-j", "-4", "route", "show", "table", "main", "default")
 	if err != nil {
@@ -183,9 +188,9 @@ func discover(host bool) ([]uplink, string, error) {
 	}
 	var links []uplink
 	for _, wan := range entries {
-		wan.Name = names[wan.Device]
+		wan.Name = w.wanNames[wan.Device]
 		wan.Index = active[wan.Device]
-		if wan.Name == "" {
+		if wan.Name == "" || wan.Index == 0 {
 			continue
 		}
 		if wan.Source == "" {
@@ -208,7 +213,7 @@ func discover(host bool) ([]uplink, string, error) {
 				continue
 			}
 		}
-		delete(names, wan.Device)
+		delete(active, wan.Device)
 		links = append(links, wan)
 	}
 	return links, "", nil
@@ -285,12 +290,12 @@ func (s *session) close() {
 	s.tun.Close()
 }
 
-func (s *session) reconcile(ctx context.Context, links []uplink, priorities map[string]string, config *tls.Config, r *report) error {
+func (s *session) reconcile(ctx context.Context, links []uplink, desired settings, config *tls.Config, server string) error {
+	priorities := desired.priorities
 	pending := make(map[string]uplink)
 	allowed := make([]uplink, 0, len(links))
 	for _, wan := range links {
 		if priorities[wan.Name] == "never" {
-			r.Paths = append(r.Paths, pathReport{Name: wan.Name, Device: wan.Device, Priority: "never", EffectivePriority: "never"})
 			continue
 		}
 		pending[wan.Device] = wan
@@ -302,7 +307,7 @@ func (s *session) reconcile(ctx context.Context, links []uplink, priorities map[
 			delete(s.paths, device)
 		}
 	}
-	if err := syncPins(r.Server, allowed); err != nil {
+	if err := syncPins(server, allowed, desired.vpn.selected()); err != nil {
 		return err
 	}
 	s.b.mu.Lock()
@@ -313,7 +318,7 @@ func (s *session) reconcile(ctx context.Context, links []uplink, priorities map[
 			pc, cancel := context.WithCancel(ctx)
 			p = &path{uplink: wan, cancel: cancel}
 			s.paths[wan.Device] = p
-			go p.connect(pc, s.b, r.Server, config)
+			go p.connect(pc, s.b, server, config)
 		}
 		switch effectivePriority(wan.Name, priorityFor(priorities, wan.Name)) {
 		case "secondary":
@@ -332,7 +337,11 @@ func (s settings) route(server string, up bool) error {
 		return hostRoutes(server, up)
 	}
 	if up {
-		_, err := command(routes, "up", s.client)
+		args := []string{"up", s.client}
+		if s.vpn.tailscale {
+			args = append(args, "tailscale")
+		}
+		_, err := command(routes, args...)
 		return err
 	}
 	_, err := command(routes, "down")
@@ -340,17 +349,24 @@ func (s settings) route(server string, up bool) error {
 }
 
 func cleanupHost(server string) error {
-	return errors.Join(hostRoutes(server, false), syncPins(server, nil))
+	return errors.Join(hostRoutes(server, false), syncPins(server, nil, false))
 }
 
-func (s *session) update(ctx context.Context, links []uplink, desired settings, config *tls.Config, r *report) error {
+func (s *session) update(ctx context.Context, links []uplink, desired settings, config *tls.Config, r *report, refresh bool) error {
 	select {
 	case err := <-s.fault:
 		return err
 	default:
 	}
-	if err := s.reconcile(ctx, links, desired.priorities, config, r); err != nil {
-		return err
+	if refresh {
+		if err := s.reconcile(ctx, links, desired, config, r.Server); err != nil {
+			return err
+		}
+	}
+	for _, wan := range links {
+		if desired.priorities[wan.Name] == "never" {
+			r.Paths = append(r.Paths, pathReport{Name: wan.Name, Device: wan.Device, Priority: "never", EffectivePriority: "never"})
+		}
 	}
 	r.Since = s.since
 	r.totals = s.last.measure(&s.b.counters)
@@ -393,16 +409,23 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 			s.routed = false
 		}
 		r.State = "connecting"
-		r.Message = "Waiting for a working WAN. Native routing is active."
+		r.Message = "Waiting for a working WAN."
 		if len(s.paths) == 0 && len(r.Paths) > 0 {
-			r.Message = "All available links are set to Never. Native routing is active."
+			r.Message = "All available links are set to Never."
+		}
+		if desired.vpn.selected() && desired.vpn.block {
+			r.Message += " Selected VPN connections are blocked until LinkBond reconnects."
+		} else {
+			r.Message += " Native routing is active."
 		}
 		return nil
 	}
-	if err := desired.route(r.Server, true); err != nil {
-		return err
+	if refresh || !s.routed {
+		if err := desired.route(r.Server, true); err != nil {
+			return err
+		}
+		s.routed = true
 	}
-	s.routed = true
 	if pending {
 		r.State = "switching"
 		r.Message = "Waiting for the server to confirm the new mode."
@@ -430,8 +453,12 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 
 func manage(ctx context.Context, servers map[string]serverProfile, host bool) error {
 	file := statusPath
+	var watch *routerWatch
 	if host {
 		file = hostStatus
+	} else {
+		watch = watchRouter()
+		defer watch.close()
 	}
 	labels := make(map[string]string)
 	for id, server := range servers {
@@ -448,17 +475,40 @@ func manage(ctx context.Context, servers map[string]serverProfile, host bool) er
 			s = nil
 		}
 		for _, server := range servers {
-			if err := syncPins(server.Address, nil); err != nil {
+			if err := syncPins(server.Address, nil, false); err != nil {
 				log.Print(err)
 			}
 		}
 	}
 	stop()
 	defer stop()
+	vpnDirty := !host
+	var vpn routerVPN
+	defer func() {
+		if vpnDirty {
+			if err := (routerVPN{}).sync(false); err != nil {
+				log.Print(err)
+			}
+		}
+	}()
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
+	var desired settings
+	var links []uplink
+	var pause string
+	var policy vpnPolicy
+	var err error
 	for {
-		desired, err := readSettings(host)
+		refresh := host || watch.changed(time.Now()) || err != nil
+		if refresh {
+			desired, err = readSettings(host)
+		}
+		if err == nil {
+			vpn = desired.vpn
+			if !desired.enabled {
+				vpn = routerVPN{}
+			}
+		}
 		if s != nil && current != desired.profile {
 			stop()
 		}
@@ -469,19 +519,30 @@ func manage(ctx context.Context, servers map[string]serverProfile, host bool) er
 			err = errors.New("Choose a paired LinkBond server.")
 		}
 		if desired.enabled && err == nil {
-			var links []uplink
-			links, r.Message, err = discover(host)
-			if err == nil && r.Message != "" {
+			if !host && watch.wanChanged("/proc/gl-kmwan/status") {
+				refresh = true
+			}
+			if refresh {
+				links, pause, err = desired.discover(watch)
+			}
+			if err == nil && pause != "" {
 				r.State = "paused"
+				r.Message = pause
 			} else if err == nil {
 				if s == nil {
 					s, err = startSession()
 					current = desired.profile
 				}
 				if err == nil {
-					err = s.update(ctx, links, desired, server.config, &r)
+					err = s.update(ctx, links, desired, server.config, &r, refresh)
 				}
 			}
+		}
+		if vpnDirty || vpn.selected() {
+			online := err == nil && desired.enabled && r.State != "paused" && s != nil && s.routed
+			vpnErr := policy.update(vpn, online, refresh)
+			vpnDirty = vpn.selected() || vpnErr != nil
+			err = errors.Join(err, vpnErr)
 		}
 		if err != nil {
 			r.State = "error"
@@ -490,7 +551,7 @@ func manage(ctx context.Context, servers map[string]serverProfile, host bool) er
 		if s != nil && (!desired.enabled || err != nil || r.State == "paused") {
 			stop()
 		}
-		if err = r.save(file); err != nil {
+		if err := r.save(file); err != nil {
 			return err
 		}
 		select {

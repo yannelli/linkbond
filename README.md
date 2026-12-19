@@ -6,7 +6,7 @@ LinkBond combines two or more internet connections through a Linux server you co
 
 For example, use hotel Wi-Fi and a phone’s cellular connection together. A single download can use both links. If the Wi-Fi drops, the download can continue over cellular with the same public IPv4 address.
 
-[Download LinkBond](https://github.com/yannelli/linkbond/releases/latest) · [Guided setup](#how-do-i-set-it-up) · [Compare alternatives](docs/speedify-openmptcprouter-alternatives.md) · [Modes](#which-mode-should-i-use) · [Link priorities](#how-do-i-set-link-priorities) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
+[Download LinkBond](https://github.com/yannelli/linkbond/releases/latest) · [Guided setup](#how-do-i-set-it-up) · [Compare alternatives](docs/speedify-openmptcprouter-alternatives.md) · [Modes](#which-mode-should-i-use) · [Link priorities](#how-do-i-set-link-priorities) · [Router VPNs](#can-i-run-a-router-vpn-over-linkbond) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
 
 <p align="center"><img src="docs/assets/dashboard.png" width="960" alt="LinkBond dashboard showing live traffic, two online connections and Balanced mode with example data"></p>
 
@@ -23,11 +23,11 @@ For example, use hotel Wi-Fi and a phone’s cellular connection together. A sin
 | Linux client | The same Linux platforms with systemd, TUN and `iproute2`. Each connection needs a distinct IPv4 address and a default route. |
 | Linux processors | x86-64 (Intel/AMD), ARM64 and ARMv7. The installer picks the binary automatically. |
 
-We [tested LinkBond 1.5.0 on a Slate 7](CONTRIBUTING.md#slate-7-upgrade-to-150) with one active WAN and an x86-64 VPS. A 20.6 MB Wi-Fi download matched the direct copy byte for byte. In a separate [test with two virtual links](CONTRIBUTING.md#link-priority-checks-for-15), a download continued on Backup after Primary failed. The dashboard previews use example data.
+We [tested LinkBond 1.7.0 on a Slate 7](CONTRIBUTING.md#slate-7-upgrade-to-170) with Ethernet and USB tethering. Both links carried traffic during a 20.6 MB Wi-Fi download that matched the direct Ethernet copy byte for byte. In a separate [test with two virtual links](PERFORMANCE.md#recovery-and-compatibility), an upload and a download each continued through an 8.5-second outage on one link. The dashboard previews use example data.
 
 ## How do I set it up?
 
-On a Mac or Linux computer, [download `linkbond-1.5.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.5.0/linkbond-1.5.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
+On a Mac or Linux computer, [download `linkbond-1.7.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.7.0/linkbond-1.7.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
 
 ```sh
 sh setup.sh
@@ -77,7 +77,7 @@ Choose a mode, confirm the settings and paste the code. Use the arrow keys and E
 
 On a router, choose **Test connection**. On Linux, run `sudo linkbond status`. Open [the IPv4 check](https://ip.openmptcprouter.com) on a connected device to check its actual exit. With a public VPS, the result should be the VPS address. A device with Ethernet and Wi-Fi may prefer another network.
 
-LinkBond routes public IPv4 traffic. Local networks, IPv6 and guest Wi-Fi keep their usual routes. The Linux client also leaves SSH on port 22 and existing routes to specific networks alone. LinkBond uses normal routing when no tunnel path works. It has no kill switch.
+LinkBond routes public IPv4 traffic. By default, local networks, IPv6 and guest Wi-Fi keep their usual routes. The Linux client also leaves SSH on port 22 and existing routes to specific networks alone. If all paths fail, LAN devices and the Linux client return to normal routing.
 
 ## Which mode should I use?
 
@@ -93,7 +93,7 @@ On Linux, run `sudo linkbond setup` again to see status, switch modes or disconn
 
 ## How do I set link priorities?
 
-In LinkBond 1.5, keep both links on **Primary** for maximum speed. To save mobile data, set your broadband connection to **Primary** and your phone to **Secondary** for extra speed when needed, or **Backup** for outages only.
+Keep both links on **Primary** for maximum speed. To save mobile data, set your broadband connection to **Primary** and your phone to **Secondary** for extra speed when needed, or **Backup** for outages only.
 
 - **Slate 7:** Open **Applications → LinkBond → Connection settings → Link priorities**. Choose a priority for each link and click **Apply**.
 - **Linux client:** Run `sudo linkbond setup`, choose **Set link priorities**, then select a link and its priority.
@@ -112,11 +112,26 @@ In LinkBond 1.5, keep both links on **Primary** for maximum speed. To save mobil
 
 [Upgrade the server first](docs/operations.md#upgrade-or-remove-linkbond). Secondary and Backup require 1.5 or later on both ends. [How priorities work](docs/operations.md#link-priorities)
 
+## Can I run a router VPN over LinkBond?
+
+Yes. In LinkBond 1.6 or later, open **Applications → LinkBond → Connection settings → Router VPN clients** on the Slate 7. Turn on **Tailscale**, **GL.iNet WireGuard clients** or both, then click **Apply**. Both switches start off. Configure the VPN and choose which devices use it in the router’s VPN settings.
+
+LinkBond carries the selected router clients’ public IPv4 connections, regardless of the **Devices** setting. The VPN still chooses the exit node or peer. Local and private connections keep their usual routes.
+
+- **Use normal WAN** (default): If the bond goes down, the VPN can reconnect over any WAN. IPv6 uses normal routing.
+- **Block selected VPNs**: While LinkBond is enabled, block those clients’ public IPv4 connections during outages and their public IPv6 connections at all times. Turning off LinkBond removes the block.
+
+An active GL.iNet WireGuard client pauses LinkBond unless you select WireGuard. OpenVPN clients and Auto SOCKS still pause LinkBond. [How LinkBond detects VPN traffic and handles outages](docs/operations.md#router-vpn-clients)
+
 ## Common questions about internet bonding
 
 ### Can I combine home broadband and 5G for one download?
 
 Yes. Connect both services as active internet connections on the router or Linux computer. In Bonded mode, LinkBond can split packets from one download across both. The slower link’s delay and the server’s bandwidth affect the result. [See tests with equal and mismatched links](PERFORMANCE.md#two-simulated-wans).
+
+### How much CPU does LinkBond use?
+
+CPU use depends on packet size, speed and mode. Redundant mode sends copies over multiple links. Starting in 1.7, LinkBond reuses packet buffers, skips path comparisons with one WAN and checks router policy after network changes. [Compare idle CPU and CPU seconds per GB with and without VPNs](PERFORMANCE.md#cpu-use-in-17).
 
 ### Will my call stay connected if one internet connection drops?
 

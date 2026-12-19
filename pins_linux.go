@@ -27,9 +27,11 @@ type pinRule struct {
 	Dst      string `json:"dst"`
 }
 
-func (p pin) rule() pinRule { return pinRule{p.Table, p.Protocol, 32079, p.Source, p.Dst} }
+func (p pin) rule(priority int) pinRule {
+	return pinRule{p.Table, p.Protocol, priority, p.Source, p.Dst}
+}
 func (r pinRule) apply(action string) error {
-	_, err := command("ip", "-4", "rule", action, "pref", "32079", "from", r.Src, "to", r.Dst, "lookup", r.Table, "protocol", "231")
+	_, err := command("ip", "-4", "rule", action, "pref", strconv.Itoa(r.Priority), "from", r.Src, "to", r.Dst, "lookup", r.Table, "protocol", "231")
 	return err
 }
 func (p pin) apply(action string) error {
@@ -49,7 +51,12 @@ func pinTable(table string) bool {
 	return err == nil && id > 33000 && id < 34000
 }
 
-func syncPins(server string, links []uplink) error {
+func syncPins(server string, links []uplink, vpn bool) error {
+	priority := 32079
+	if vpn {
+		// Reach the bond server over the WAN even with a VPN default route.
+		priority = 120
+	}
 	endpoint, err := netip.ParseAddr(server)
 	if err != nil || !endpoint.Is4() {
 		return fmt.Errorf("invalid server address")
@@ -104,13 +111,13 @@ func syncPins(server string, links []uplink) error {
 	present := make(map[string]bool)
 	selected := make(map[string]bool)
 	for _, r := range rules {
-		if r.Priority != 32079 || r.Protocol != "231" || r.Dst != server || !pinTable(r.Table) {
+		if (r.Priority != 32079 && r.Priority != 120) || r.Protocol != "231" || r.Dst != server || !pinTable(r.Table) {
 			if _, ok := wanted[r.Table]; ok {
 				return fmt.Errorf("routing table %s is already in use", r.Table)
 			}
 			continue
 		}
-		if r == wanted[r.Table].rule() {
+		if r == wanted[r.Table].rule(priority) {
 			selected[r.Table] = true
 			continue
 		}
@@ -143,7 +150,7 @@ func syncPins(server string, links []uplink) error {
 			}
 		}
 		if !selected[table] {
-			if err = p.rule().apply("add"); err != nil {
+			if err = p.rule(priority).apply("add"); err != nil {
 				return err
 			}
 		}

@@ -134,6 +134,9 @@ function M.get_config()
         links = links(c),
         priorities = saved_priorities(c),
         enabled = enabled,
+        tailscale = c:get('linkbond', 'main', 'tailscale') == '1',
+        wireguard = c:get('linkbond', 'main', 'wireguard') == '1',
+        vpnFallback = c:get('linkbond', 'main', 'vpn_fallback') == 'block' and 'block' or 'wan',
         client = c:get('linkbond', 'main', 'client') or '',
         mode = modes[mode] and mode or 'redundant',
         profile = saved_profile(c),
@@ -168,6 +171,11 @@ function M.set_config(p)
         or (p.mode ~= nil and not modes[p.mode])
         or (p.profile ~= nil and type(p.profile) ~= 'string') then
         return { error = 'Check the LinkBond settings.' }
+    end
+    if (p.tailscale ~= nil and type(p.tailscale) ~= 'boolean')
+        or (p.wireguard ~= nil and type(p.wireguard) ~= 'boolean')
+        or (p.vpnFallback ~= nil and p.vpnFallback ~= 'wan' and p.vpnFallback ~= 'block') then
+        return { error = 'Check the VPN routing settings.' }
     end
     local encoded
     if p.priorities ~= nil then
@@ -204,10 +212,13 @@ function M.set_config(p)
     if not c:set('linkbond', 'main', 'enabled', p.enabled and '1' or '0')
         or (p.mode and not c:set('linkbond', 'main', 'mode', p.mode))
         or (profile and not c:set('linkbond', 'main', 'profile', profile))
+        or (p.tailscale ~= nil and not c:set('linkbond', 'main', 'tailscale', p.tailscale and '1' or '0'))
+        or (p.wireguard ~= nil and not c:set('linkbond', 'main', 'wireguard', p.wireguard and '1' or '0'))
+        or (p.vpnFallback and not c:set('linkbond', 'main', 'vpn_fallback', p.vpnFallback))
         or not c:commit('linkbond') then
         return { error = 'Could not save LinkBond settings.' }
     end
-    return { ok = true }
+    return { ok = true, tailscale = p.tailscale, wireguard = p.wireguard, vpnFallback = p.vpnFallback }
 end
 
 local function active_status()
@@ -216,12 +227,12 @@ local function active_status()
     local active = s.state == 'single' or s.state == 'redundant' or s.state == 'bonded'
     local settled = config.mode == 'balanced' or config.mode == s.mode
     if config.enabled and active and settled and config.profile == s.profile and ipv4(s.server) then
-        return s
+        return s, config
     end
 end
 
 function M.test()
-    local s = active_status()
+    local s, config = active_status()
     if not s then
         return { ok = false, message = 'Connect LinkBond before running the test.' }
     end
@@ -230,8 +241,9 @@ function M.test()
     if not proc then return { ok = false, message = 'Could not start the connection test.' } end
     local data = proc:stdout_read_all()
     local ok = proc:wait()
-    local current = active_status()
-    if not current or current.profile ~= s.profile or current.server ~= s.server or current.since ~= s.since then
+    local current, saved = active_status()
+    if not current or current.profile ~= s.profile or current.server ~= s.server or current.since ~= s.since
+        or config.tailscale ~= saved.tailscale or config.wireguard ~= saved.wireguard or config.vpnFallback ~= saved.vpnFallback then
         return { ok = false, message = 'The connection changed. Run the test again.' }
     end
     local address = data and data:match('^%s*([%d.]+)%s*$')

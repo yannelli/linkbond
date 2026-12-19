@@ -131,6 +131,14 @@ func (b *bond) trafficTier(now time.Time) linkTier {
 // RTT are normal; only the excess adds queueing delay. Bound that queue even
 // if the kernel socket would accept several seconds of additional traffic.
 func (b *bond) choosePath(now time.Time) *lane {
+	if len(b.lanes) == 1 {
+		for _, l := range b.lanes {
+			if len(l.queue) == cap(l.queue) || !l.available(now) || !l.hasCredit(l.delay(), 0, !now.Before(l.resumeAt)) {
+				return nil
+			}
+			return l
+		}
+	}
 	var best *lane
 	var lowest uint64
 	var slowest time.Duration
@@ -152,21 +160,14 @@ func (b *bond) choosePath(now time.Time) *lane {
 		if ready && (now.Before(l.resumeAt) || rtt-fastest > reorderWait) {
 			continue
 		}
-		ms := uint64(rtt / time.Millisecond)
+		lead := min(32*time.Millisecond, max(0, slowest-rtt)/2)
+		if !l.hasCredit(rtt, lead, rtt == fastest) {
+			continue
+		}
 		flight := l.assigned - l.acked
 		rate := l.rate.perMS
 		if rate == 0 {
 			rate = b.rate.perMS
-		}
-		// Allow the shortest path to get ahead by part of the propagation
-		// difference, with room for two outstanding receipt blocks.
-		lead := uint64(min(32*time.Millisecond, max(0, slowest-rtt)/2) / time.Millisecond)
-		limit := max(128<<10, max(l.rate.perMS, 1024)*(ms+lead+8)+2*receiptBytes)
-		if rtt == fastest && l.acked < 4*receiptBytes {
-			limit = max(limit, 256<<10)
-		}
-		if flight >= limit {
-			continue
 		}
 		if rate == 0 && l.baseRTT > 0 {
 			rate = receiptBytes / 2
@@ -180,6 +181,15 @@ func (b *bond) choosePath(now time.Time) *lane {
 	return best
 }
 
+func (l *lane) hasCredit(rtt, lead time.Duration, fastest bool) bool {
+	ms := uint64(rtt/time.Millisecond + lead/time.Millisecond)
+	limit := max(128<<10, max(l.rate.perMS, 1024)*(ms+8)+2*receiptBytes)
+	if fastest && l.acked < 4*receiptBytes {
+		limit = max(limit, 256<<10)
+	}
+	return l.assigned-l.acked < limit
+}
+
 func (l *lane) delay() time.Duration {
 	measured := time.Duration(l.stats.rtt.Load())
 	if l.baseRTT == 0 || measured > l.baseRTT+reorderWait {
@@ -188,16 +198,16 @@ func (l *lane) delay() time.Duration {
 	return l.baseRTT
 }
 
-func (l *lane) account(frame []byte, now time.Time) {
+func (l *lane) account(frame *packetFrame, now time.Time) {
 	if l.assigned == l.acked {
 		l.progressAt = now
 	}
-	l.assigned += uint64(len(frame) - header)
+	l.assigned += uint64(frame.n)
 }
 
 // Called with b.mu held by the TUN reader. Release it while waiting
 // for a writer or a recovered path, but never send into a replacement session.
-func (b *bond) stripe(frame []byte) {
+func (b *bond) stripe(frame *packetFrame) {
 	now := time.Now()
 	l := b.choosePath(now)
 	if l == nil {
@@ -210,11 +220,13 @@ func (b *bond) stripe(frame []byte) {
 			case <-b.space:
 				b.mu.Lock()
 				if b.peer != peer {
+					frame.release()
 					return
 				}
 				now = time.Now()
 				l = b.choosePath(now)
 			case <-timer.C:
+				frame.release()
 				b.mu.Lock()
 				if b.peer == peer {
 					b.sequence--
@@ -226,10 +238,10 @@ func (b *bond) stripe(frame []byte) {
 			}
 		}
 	}
-	order.PutUint16(frame, dataStriped|uint16(len(frame)-header))
-	l.queue <- frame
+	order.PutUint16(frame.buf[:], dataStriped|uint16(frame.n))
 	l.account(frame, now)
 	if len(b.lanes) > 1 {
-		l.pending.remember(l.assigned, frame)
+		l.pending.remember(l.assigned, frame.retain())
 	}
+	l.queue <- frame
 }

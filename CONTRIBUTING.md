@@ -2,7 +2,7 @@
 
 Run `sh check.sh` on Linux or macOS with Go 1.24 or newer, Python 3.10+, Node.js 20+ and Lua 5.1+ with `luac`. Use a host supported by the Go race detector. Go uses the standard library. The GL.iNet admin panel provides Vue 2, UCI and the authenticated RPC environment.
 
-The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.5.0 && shasum -a 256 -c SHA256SUMS)`.
+The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.7.0 && shasum -a 256 -c SHA256SUMS)`.
 
 ## Source layout
 
@@ -11,10 +11,16 @@ The script checks formatting, vets the host and Linux builds, runs race tests, r
 | `setup.sh`, `setup_linux.go`, `menu_linux.go` | Archive entry point, Linux setup, terminal and management menu |
 | `pair.go`, `enroll.go`, `identity.go`, `servers.go` | Invitation, TLS identity and profiles |
 | `view.js`, `rpc.lua`, `router_pair_linux.go` | Router dashboard and authenticated setup |
-| `main_linux.go`, `router_linux.go`, `priorities_linux.go`, `tun_linux.go` | Service lifecycle, shared client loop, priority settings and TUN |
-| `host_linux.go`, `pins_linux.go`, `routes.sh`, `server-network.sh` | Linux client policy, WAN pins, router policy and Linux server networking |
-| `bond.go`, `scheduler.go`, `repair.go`, `reorder.go`, `quality.go` | Transport, recovery and automatic mode decisions |
+| `main_linux.go`, `router_linux.go`, `router_watch_linux.go`, `priorities_linux.go`, `tun_linux.go` | Service lifecycle, shared client loop, router notifications, priority settings and TUN |
+| `host_linux.go`, `pins_linux.go`, `vpn_linux.go`, `routes.sh`, `server-network.sh` | Linux client policy, WAN pins, router VPN and LAN routing, Linux server networking |
+| `bond.go`, `frame.go`, `scheduler.go`, `repair.go`, `reorder.go`, `quality.go` | Transport, packet buffers, recovery and automatic mode decisions |
 | `build.py`, `linkbond*.service`, `linkbond.init`, `linkbond.config` | Linux artifacts, router package, services and defaults |
+
+## Go build profile
+
+Go automatically uses `default.pgo` for profile-guided optimization. Check the `-pgo` entry in `go version -m dist/linkbond-1.7.0/linkbond-linux-arm64`. To build a comparison binary, pass `-pgo=off` to `go build` with the same architecture and build flags.
+
+The 1.7 profile combines client and server CPU samples from a Go 1.27.3 build of 1.6 on Debian 13 ARM64. To refresh it, instrument a disposable copy with `runtime/pprof` at startup and stop profiling on clean exit. Build with `-trimpath -pgo=off`. Run both ends with TUN, TLS and MPTCP over two 180 Mbps virtual WANs with 4 ms delay each way. Run two parallel TCP streams for 16 seconds in each direction in Bonded and five seconds each in Redundant. Merge the profiles with `go tool pprof -proto client.pprof server.pprof > default.pgo`. Inspect the profile for private paths and labels before adding it. Compare release binaries without instrumentation using the [performance checks](PERFORMANCE.md).
 
 ## Release checks
 
@@ -22,7 +28,32 @@ The script checks formatting, vets the host and Linux builds, runs race tests, r
 2. Check public HTTPS through `tunbond`, private routes and direct SSH. Exercise two uplinks, a link outage and recovery. Block forwarding in a test namespace and verify failed setup restores the previous routes. Stop both services and check the original policy, firewall tables and forwarding state.
 3. On a test Slate 7, install through SSH with a separate management connection. Check the wizard, DHCP device list, manual address, mode change, second server and connection test. Compare configuration and pairing files before and after an upgrade. Inspect the responsive dashboard and keyboard controls.
 4. On two virtual links, check Primary and Backup in both directions. Disconnect the primary link during a download, verify the checksum and restore the link. Check Secondary under load and confirm Never removes the link’s tunnel and routing rule. Test a 1.4 peer in both roles.
-5. Publish only the artifacts named in the release checksum file, plus `SHA256SUMS`. Never include private configuration, real network screenshots, keys or live codes.
+5. Check [router VPN clients](docs/operations.md#router-vpn-clients) separately and together. Verify the peer sees the server’s exit, unrelated sockets stay on their normal routes, a lost WAN leaves the VPN online, and both fallback settings work when the server stops. Check native rules and WireGuard settings after disconnecting.
+6. Publish only the artifacts named in the release checksum file, plus `SHA256SUMS`. Never include private configuration, real network screenshots, keys or live codes.
+
+## Transport and routing checks for 1.7
+
+The [CPU comparison](PERFORMANCE.md#cpu-use-in-17) used the same ARM64 executable as the router package. With two virtual WANs, 1.7 exchanged files in both directions in Bonded and Redundant modes with 1.4 and 1.6 peers, testing each version as both client and server. Every SHA-256 digest matched. An 80 MiB transfer in each direction continued through an 8.5-second outage on one link and used both links again after recovery.
+
+In the router VM, external deletion of the VPN guard route, WAN pin, LAN policy, forwarding rule and nftables table triggered repairs within 2.1 seconds each. We tested atomic settings changes, Auto SOCKS pause and resume, WireGuard port and mark changes, both outage policies and reconnection. The direct Tailscale path took 11.2 seconds to switch back to the server after its route returned. Shutdown removed LinkBond state and preserved unrelated routes, rules and VPN settings. These checks used a simulated router.
+
+### Slate 7 upgrade to 1.7.0
+
+We upgraded an x86-64 VPS from 1.5.0 and an x86-64 Linux container from 1.3.0. The Slate 7 (GL-BE3600, firmware 4.10.3) reconnected to the container on both WANs while still on 1.5.0. A separate TLS 1.3 check from the router verified the VPS certificate and negotiated `linkbond/4`.
+
+After the router upgrade, the running binaries matched the release checksums. Both profiles, pairing files, Balanced mode, main LAN scope and native network and firewall settings matched the backups. Ethernet and USB tethering both carried traffic over MPTCP. A Wi-Fi client downloaded all 20,575,020 bytes of the [Python 3.12.0 source archive](https://www.python.org/ftp/python/3.12.0/Python-3.12.0.tar.xz) through the container. The file matched the direct Ethernet copy byte for byte. The server tunnel recorded 41 transmit drops. Neither link reconnected during the transfer.
+
+**Test connection** passed. We checked the live dashboard at 390, 820 and 1366 px, edited the two VPN switches and fallback policy, then canceled. Both switches returned to Off. The GL.iNet switches dropped the explicit `aria-checked` attribute after cancellation. Chrome 159 still reported both switches as unchecked in its accessibility tree. VPN traffic and outage tests used the lab.
+
+## Router VPN checks for 1.6
+
+A Debian 13 ARM64 VM ran the 1.6 router binary, a 1.5 server and remote VPN peers in separate network namespaces. The router used simulated UCI, Multi-WAN status and an `fw4` chain with two virtual WANs. Two Tailscale 1.92.5 nodes used a private Headscale 0.27.1 server. The WireGuard peers used Linux kernel interfaces.
+
+The remote peers saw the LinkBond server’s address for direct Tailscale UDP and WireGuard traffic. We checked each selection separately, both together, a WireGuard port and mark change, and public IPv6 route blocking. Both VPNs worked with one WAN down. We stopped the server, verified blocking, switched to normal WAN fallback and checked that both VPNs returned to the bond when we restarted the server.
+
+A Tailscale peer could keep sending replies to the previous WAN after a settings change. We verified the fix with the remote peer’s active endpoint, traffic counters and bidirectional pings. In one switch, the data path took 41 seconds to change after a successful discovery ping. Some traffic was lost during the switch. The input filter still accepted private peers and unrelated sockets.
+
+The block survived a forced router daemon exit. Cleanup preserved unrelated rules and routes, including other entries in the same table. Dashboard checks used Vue 2.7.16 and simulated GL.iNet controls at 320, 390, 820 and 1366 px. The Slate 7 accepted the input rule in `nft -c` check mode. The physical router went directly from 1.5.0 to 1.7.0.
 
 ## Link priority checks for 1.5
 

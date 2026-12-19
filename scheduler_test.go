@@ -7,8 +7,8 @@ import (
 
 func TestAdaptiveDelivery(t *testing.T) {
 	b := newBond(nil, true)
-	fast := &lane{queue: make(chan []byte, 1), stats: &health{}}
-	slow := &lane{queue: make(chan []byte, 1), stats: &health{}}
+	fast := &lane{queue: make(chan *packetFrame, 1), stats: &health{}}
+	slow := &lane{queue: make(chan *packetFrame, 1), stats: &health{}}
 	b.lanes[1], b.lanes[2] = fast, slow
 	for id, l := range b.lanes {
 		if _, err := b.feedback(id, l, 1, 0); err != nil {
@@ -17,11 +17,13 @@ func TestAdaptiveDelivery(t *testing.T) {
 	}
 	for i := 0; i < 100; i++ {
 		b.mu.Lock()
-		b.stripe(make([]byte, header+1000))
+		b.stripe(getFrame(1000))
 		b.mu.Unlock()
 		select {
-		case <-fast.queue:
-		case <-slow.queue:
+		case frame := <-fast.queue:
+			frame.release()
+		case frame := <-slow.queue:
+			frame.release()
 		default:
 			t.Fatal("missing frame")
 		}
@@ -53,7 +55,7 @@ func TestPathDelayAtMeasuredRate(t *testing.T) {
 	b := newBond(nil, true)
 	now := time.Now()
 	for id, rtt := range []time.Duration{8 * time.Millisecond, 80 * time.Millisecond} {
-		l := &lane{queue: make(chan []byte, 1), stats: &health{}, feedbackAt: now}
+		l := &lane{queue: make(chan *packetFrame, 1), stats: &health{}, feedbackAt: now}
 		l.stats.rtt.Store(int64(rtt))
 		b.lanes[uint32(id+1)] = l
 	}
@@ -73,11 +75,38 @@ func TestPathDelayAtMeasuredRate(t *testing.T) {
 	}
 }
 
+func TestOnlyPathStillNeedsCreditAndProgress(t *testing.T) {
+	b := newBond(nil, false)
+	now := time.Now()
+	l := &lane{stats: &health{tier: backup}, queue: make(chan *packetFrame, 1), feedbackAt: now, progressAt: now}
+	b.lanes[1] = l
+	if b.choosePath(now) != l {
+		t.Fatal("only path did not take over")
+	}
+	l.queue <- getFrame(100)
+	if b.choosePath(now) != nil {
+		t.Fatal("selected a full queue")
+	}
+	(<-l.queue).release()
+	l.assigned = 256 << 10
+	if b.choosePath(now) != nil {
+		t.Fatal("exceeded the single path credit limit")
+	}
+	l.acked = l.assigned - receiptBytes
+	if b.choosePath(now) != l || b.choosePath(now.Add(time.Second)) != nil {
+		t.Fatal("failed to distinguish progress from a stall")
+	}
+	l.acked = l.assigned
+	if b.choosePath(now.Add(3*time.Second)) != nil {
+		t.Fatal("selected a path with stale feedback")
+	}
+}
+
 func TestPathCreditsAndRecovery(t *testing.T) {
 	now := time.Now()
 	b := newBond(nil, true)
 	for id := uint32(1); id <= 2; id++ {
-		l := &lane{stats: &health{}, queue: make(chan []byte, 1), feedbackAt: now, progressAt: now}
+		l := &lane{stats: &health{}, queue: make(chan *packetFrame, 1), feedbackAt: now, progressAt: now}
 		l.stats.rtt.Store(int64(10 * time.Millisecond))
 		b.lanes[id] = l
 	}

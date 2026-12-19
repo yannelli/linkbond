@@ -13,5 +13,6 @@ start_service() {
 }
 
 service_stopped() {
+    /usr/bin/linkbond router-vpn-cleanup
     /usr/libexec/linkbond-routes down
 }

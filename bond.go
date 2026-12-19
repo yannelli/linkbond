@@ -78,7 +78,7 @@ type health struct {
 type lane struct {
 	conn            *tls.Conn
 	legacy          bool
-	queue           chan []byte
+	queue           chan *packetFrame
 	stats           *health
 	stalled         bool // Only the TUN reader updates this flag.
 	assigned, acked uint64
@@ -92,6 +92,7 @@ type lane struct {
 	received        atomic.Uint64
 	partialReceipts atomic.Bool
 	receipt         chan struct{}
+	receiptDue      bool
 }
 
 type bond struct {
@@ -105,6 +106,7 @@ type bond struct {
 	requested, active uint64
 	sequence          uint64
 	space             chan struct{}
+	progress          *time.Timer
 	reorder           reorderQueue
 	rate              deliveryRate
 	counters
@@ -149,45 +151,59 @@ func (b *bond) detach(id uint32, l *lane) {
 		delete(b.lanes, id)
 		b.repair(l, time.Now())
 	}
+	l.pending.clear()
+	for len(l.queue) > 0 {
+		(<-l.queue).release()
+	}
 	l.stats.online.Store(false)
 }
 
 func (b *bond) sendPackets() error {
 	defer b.reorder.reset()
-	var buf [mtu + header + 1]byte
 	var busy []*lane
 	for {
-		n, err := b.tun.Read(buf[header:])
+		frame := getFrame(0)
+		n, err := b.tun.Read(frame.buf[header:])
 		if err != nil {
+			frame.release()
 			return err
 		}
 		// An address the peer rejects would leave a hole in its reorder queue.
-		if n > mtu || !validPacket(buf[header:header+n], !b.server) {
+		if n > mtu || !validPacket(frame.buf[header:header+n], !b.server) {
+			frame.release()
 			continue
 		}
-		frame := append([]byte(nil), buf[:header+n]...)
+		frame.n = n
 		b.tx.Add(uint64(n))
 		b.mu.Lock()
 		if len(b.lanes) == 0 {
 			b.mu.Unlock()
+			frame.release()
 			continue
 		}
 		b.sequence++
-		order.PutUint16(frame, uint16(n))
-		order.PutUint64(frame[2:], b.sequence)
+		order.PutUint64(frame.buf[2:], b.sequence)
 		if b.active&1 != 0 {
 			b.stripe(frame)
+			if len(b.lanes) > 1 {
+				b.watchProgress()
+			}
 			b.mu.Unlock()
 			continue
 		}
+		order.PutUint16(frame.buf[:], uint16(n))
 		sent, responsive := false, false
 		now := time.Now()
-		through := b.trafficTier(now)
+		through := backup
+		if len(b.lanes) > 1 {
+			through = b.trafficTier(now)
+		}
 		for _, l := range b.lanes {
 			// A new v4 server lane has no priority until its first client probe.
 			if l.stats.tier > through || (b.server && !l.legacy && l.feedbackAt.IsZero()) {
 				continue
 			}
+			frame.retain()
 			select {
 			case l.queue <- frame:
 				sent = true
@@ -196,6 +212,7 @@ func (b *bond) sendPackets() error {
 				}
 			default:
 				if l.stalled {
+					frame.release()
 					l.stats.drops.Add(1)
 				} else {
 					busy = append(busy, l)
@@ -216,6 +233,7 @@ func (b *bond) sendPackets() error {
 				select {
 				case l.queue <- frame:
 				case <-wait.Done():
+					frame.release()
 					l.stalled = true
 					l.stats.drops.Add(1)
 				}
@@ -224,6 +242,7 @@ func (b *bond) sendPackets() error {
 			clear(busy)
 			busy = busy[:0]
 		}
+		frame.release()
 	}
 }
 
@@ -240,14 +259,26 @@ func validPacket(packet []byte, server bool) bool {
 }
 
 func (b *bond) deliver(id uint32, l *lane, seq uint64, packet []byte, striped bool) error {
-	if !validPacket(packet, b.server) {
-		return nil
+	valid := validPacket(packet, b.server)
+	if valid {
+		l.stats.rx.Add(uint64(len(packet)))
 	}
-	l.stats.rx.Add(uint64(len(packet)))
 	b.mu.Lock()
 	if b.lanes[id] != l {
 		b.mu.Unlock()
 		return net.ErrClosed
+	}
+	if striped {
+		total := l.received.Add(uint64(len(packet)))
+		if total%receiptBytes < uint64(len(packet)) {
+			l.notifyReceipt()
+		}
+		l.receiptDue = true
+		b.watchProgress()
+	}
+	if !valid {
+		b.mu.Unlock()
+		return nil
 	}
 	if !b.seen.accept(seq) {
 		b.mu.Unlock()
@@ -260,6 +291,13 @@ func (b *bond) deliver(id uint32, l *lane, seq uint64, packet []byte, striped bo
 	return b.output(seq, packet, striped)
 }
 
+func (l *lane) notifyReceipt() {
+	select {
+	case l.receipt <- struct{}{}:
+	default:
+	}
+}
+
 func (l *lane) write(frame []byte) error {
 	l.conn.SetWriteDeadline(time.Now().Add(4 * time.Second))
 	_, err := l.conn.Write(frame)
@@ -269,8 +307,6 @@ func (l *lane) write(frame []byte) error {
 func (b *bond) writer(ctx context.Context, l *lane, started time.Time) error {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	check := time.NewTicker(20 * time.Millisecond)
-	defer check.Stop()
 	var lastReceipt uint64
 	var batch [recordSize]byte
 	probe := func() error {
@@ -298,6 +334,7 @@ func (b *bond) writer(ctx context.Context, l *lane, started time.Time) error {
 		}
 	}
 	for {
+		var frame *packetFrame
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -307,41 +344,60 @@ func (b *bond) writer(ctx context.Context, l *lane, started time.Time) error {
 					return err
 				}
 			}
-		case now := <-check.C:
-			b.checkProgress(now)
+			continue
 		case <-l.receipt:
-		case frame := <-l.queue:
-			available := len(l.queue)
-			if available == cap(l.queue)-1 {
-				b.wakeSender()
-			}
-			// Drain only frames already waiting. An isolated packet never waits for a batch.
-			payload := len(frame) - header
-			if available > 0 {
-				frame = append(batch[:0], frame...)
-				for available > 0 && len(frame)+header+mtu <= len(batch) {
-					next := <-l.queue
-					frame = append(frame, next...)
-					payload += len(next) - header
-					available--
-				}
-			}
-			if err := l.write(frame); err != nil {
-				return err
-			}
-			l.stats.tx.Add(uint64(payload))
+		case frame = <-l.queue:
+		}
+		out := batch[:0]
+		total := l.received.Load()
+		if total != lastReceipt && (frame == nil || total/receiptBytes != lastReceipt/receiptBytes) {
+			out = batch[:header]
+			order.PutUint16(out, ackFrame)
+			order.PutUint64(out[2:], total)
+			lastReceipt = total
+		} else if frame == nil {
 			continue
 		}
-		if total := l.received.Load(); total != lastReceipt {
-			var ack [header]byte
-			order.PutUint16(ack[:2], ackFrame)
-			order.PutUint64(ack[2:], total)
-			if err := l.write(ack[:]); err != nil {
-				return err
-			}
-			lastReceipt = total
+		if err := b.writeBatch(l, frame, out); err != nil {
+			return err
 		}
 	}
+}
+
+// Combine a due receipt and queued data without waiting for another frame.
+func (b *bond) writeBatch(l *lane, frame *packetFrame, out []byte) error {
+	if frame == nil {
+		select {
+		case frame = <-l.queue:
+		default:
+			return l.write(out)
+		}
+	}
+	available := len(l.queue)
+	if available == cap(l.queue)-1 {
+		b.wakeSender()
+	}
+	payload := frame.n
+	var err error
+	if available == 0 && len(out) == 0 {
+		err = l.write(frame.bytes())
+		frame.release()
+	} else {
+		out = append(out, frame.bytes()...)
+		frame.release()
+		for available > 0 && len(out)+header+mtu <= cap(out) {
+			next := <-l.queue
+			out = append(out, next.bytes()...)
+			payload += next.n
+			next.release()
+			available--
+		}
+		err = l.write(out)
+	}
+	if err == nil {
+		l.stats.tx.Add(uint64(payload))
+	}
+	return err
 }
 
 func (b *bond) readFrames(id uint32, l *lane, started time.Time) error {
@@ -437,15 +493,6 @@ func (b *bond) readFrames(id uint32, l *lane, started time.Time) error {
 				}
 			}
 		case (kind == 0 || kind == dataStriped) && n >= 20:
-			if kind == dataStriped {
-				total := l.received.Add(uint64(n))
-				if total%receiptBytes < uint64(n) {
-					select {
-					case l.receipt <- struct{}{}:
-					default:
-					}
-				}
-			}
 			if err := b.deliver(id, l, seq, payload, kind == dataStriped); err != nil {
 				return err
 			}
@@ -506,7 +553,7 @@ func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *he
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	l := &lane{conn: conn, legacy: legacy, stats: stats, queue: make(chan []byte, 512), receipt: make(chan struct{}, 1)}
+	l := &lane{conn: conn, legacy: legacy, stats: stats, queue: make(chan *packetFrame, 512), receipt: make(chan struct{}, 1)}
 	b.attach(id, peer, l)
 	defer b.detach(id, l)
 	session, cancel := context.WithCancel(ctx)

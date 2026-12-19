@@ -15,10 +15,10 @@ bypass="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0
 
 mode=${1-}
 client=${2-}
-case "$mode:$#" in
-    up:1|up:2) ;;
-    down:1) ;;
-    *) fail 'Usage: linkbond-routes up [clientIPv4] | down' ;;
+tailscale=${3-}
+case "$mode:$#:$tailscale" in
+    up:1:|up:2:|up:3:tailscale|down:1:) ;;
+    *) fail 'Usage: linkbond-routes up [clientIPv4 [tailscale]] | down' ;;
 esac
 
 source=${client:-all}
@@ -116,10 +116,13 @@ app=$(nft_list -y list table ip linkbond)
 mss_out=
 mss_in=
 nat=
+ts_input=
 while read -r line; do
     case "$line" in
-        ''|'table ip linkbond {'|'}'|'chain linkbond_mss {'|'chain linkbond_nat {') ;;
+        ''|'table ip linkbond {'|'}'|'chain linkbond_mss {'|'chain linkbond_nat {'|'chain linkbond_ts {') ;;
         'type filter hook forward priority -151; policy accept;'|'type nat hook postrouting priority 99; policy accept;') ;;
+        'type filter hook input priority -1; policy accept;') ;;
+        'iifname != "tunbond" meta l4proto udp socket mark & 0x00ff0000 == 0x00080000 ip saddr != { '*' } drop comment "linkbond-ts"') ts_input=tailscale ;;
         "$forward tcp flags "*'tcp option maxseg size set 1340 comment "linkbond-mss-out"') mss_out=yes ;;
         "$reply tcp flags "*'tcp option maxseg size set 1340 comment "linkbond-mss-in"') mss_in=yes ;;
         'oifname "tunbond" masquerade comment "linkbond-nat"') nat=yes ;;
@@ -136,7 +139,7 @@ if [ -n "$handle" ] && { [ "$mode" = down ] || [ "$current" != "$allow" ]; }; th
 fi
 if [ -n "$app" ]; then
     [ -n "$mss_out$mss_in$nat" ] || fail 'Unrecognized nft table ip linkbond.'
-    if [ "$mode" = down ] || [ -z "$mss_out" ] || [ -z "$mss_in" ] || [ -z "$nat" ]; then
+    if [ "$mode" = down ] || [ -z "$mss_out" ] || [ -z "$mss_in" ] || [ -z "$nat" ] || [ "$ts_input" != "$tailscale" ]; then
         batch="$batch
 delete table ip linkbond"
         app=
@@ -169,6 +172,14 @@ add rule ip linkbond linkbond_mss $forward $clamp comment \"linkbond-mss-out\"
 add rule ip linkbond linkbond_mss $reply $clamp comment \"linkbond-mss-in\"
 add chain ip linkbond linkbond_nat { type nat hook postrouting priority 99; policy accept; }
 add rule ip linkbond linkbond_nat oifname \"tunbond\" masquerade comment \"linkbond-nat\""
+        if [ -n "$tailscale" ]; then
+            # Tailscale peers can keep sending to the old WAN after the bond recovers.
+            local_nets=
+            for net in $bypass; do local_nets="${local_nets:+$local_nets, }$net"; done
+            batch="$batch
+add chain ip linkbond linkbond_ts { type filter hook input priority -1; policy accept; }
+add rule ip linkbond linkbond_ts iifname != \"tunbond\" meta l4proto udp socket mark & 0x00ff0000 == 0x00080000 ip saddr != { $local_nets } drop comment \"linkbond-ts\""
+        fi
     fi
     if [ -z "$handle" ]; then
         batch="$batch
