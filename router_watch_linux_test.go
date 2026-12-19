@@ -85,7 +85,7 @@ func TestRouterHealthBetweenChecks(t *testing.T) {
 	changes := hostIPFixture(t)
 	desired := settings{host: true, priorities: map[string]string{"wan": "primary", "secondwan": "never"}}
 	links := []uplink{{Name: "wan", Device: "eth0"}, {Name: "secondwan", Device: "eth1"}}
-	p := &path{uplink: links[0]}
+	p := &path{uplink: links[0], isp: ispCache{name: "Example Fiber", next: time.Now().Add(time.Hour)}}
 	s := session{b: newBond(nil, false), paths: map[string]*path{"eth0": p}}
 	for _, tc := range []struct {
 		online, transition bool
@@ -97,6 +97,9 @@ func TestRouterHealthBetweenChecks(t *testing.T) {
 		}
 		if s.routed != tc.online || len(r.Paths) != 2 || r.Paths[0].Online != tc.online || r.Paths[1].Priority != "never" {
 			t.Fatalf("online=%v, routed=%v, paths=%v", tc.online, s.routed, r.Paths)
+		}
+		if (r.Paths[0].ISP == "Example Fiber") != tc.online || r.Paths[1].ISP != "" {
+			t.Fatalf("unexpected ISP labels: %v", r.Paths)
 		}
 		if got := changes(); (len(got) != 0) != tc.transition {
 			t.Fatalf("transition=%v, commands=%v", tc.transition, got)

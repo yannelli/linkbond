@@ -53,6 +53,7 @@ type pathReport struct {
 	totals
 	Name              string  `json:"name"`
 	Device            string  `json:"device"`
+	ISP               string  `json:"isp,omitempty"`
 	Priority          string  `json:"priority"`
 	EffectivePriority string  `json:"effectivePriority"`
 	Standby           bool    `json:"standby"`
@@ -222,13 +223,14 @@ func (s settings) discover(w *routerWatch) ([]uplink, string, error) {
 type path struct {
 	uplink
 	stats  health
+	isp    ispCache
 	last   sample
 	cancel context.CancelFunc
 }
 
 func (p *path) connect(ctx context.Context, b *bond, server string, config *tls.Config) {
 	for ctx.Err() == nil {
-		raw, err := dialWAN(ctx, p.uplink, net.JoinHostPort(server, port))
+		raw, err := dialWAN(ctx, p.uplink, net.JoinHostPort(server, port), true)
 		if err == nil {
 			p.stats.problem.Store("")
 			err = b.runLane(ctx, tls.Client(raw, config), uint32(p.Index), &p.stats)
@@ -381,6 +383,7 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 		snapshot.Priority = priorityFor(desired.priorities, p.Name)
 		snapshot.EffectivePriority = effectivePriority(p.Name, snapshot.Priority)
 		if snapshot.Online {
+			snapshot.ISP = p.isp.current(ctx, p.uplink, now)
 			group := &quality
 			if p.stats.tier > through && snapshot.TxRate == 0 && snapshot.RxRate == 0 {
 				snapshot.Standby = true

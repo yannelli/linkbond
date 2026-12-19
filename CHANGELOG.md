@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.8.0
+
+- Compare download, upload, delay and estimated voice quality on the Slate 7 dashboard. Inspect the traffic chart by touch, mouse or keyboard.
+- Organize connection settings into General, Link priorities and Router VPN clients. Switch tabs with the arrow keys and apply or cancel all edits together.
+- Show the network operator beside each online uplink’s priority on the Slate 7 and in `linkbond status`. [ISP lookups](docs/operations.md#isp-names) run in the background and use the individual WAN.
+
 ## 1.7.0
 
 - Reduce idle router CPU use by checking routes and firewall rules after network changes, with a periodic check for missed events.

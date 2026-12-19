@@ -68,8 +68,8 @@ func TestSetupPathStatus(t *testing.T) {
 		want string
 	}{
 		{pathReport{Online: true, RTT: 12, MOS: 4}, "primary · 12.0 ms · quality 4.00/4.5"},
-		{pathReport{Priority: "auto", EffectivePriority: "secondary", Online: true, Standby: true, RTT: 32, MOS: 4},
-			"automatic (secondary) · standby · 32.0 ms · quality 4.00/4.5"},
+		{pathReport{Priority: "auto", EffectivePriority: "secondary", ISP: "Example Mobile", Online: true, Standby: true, RTT: 32, MOS: 4},
+			"automatic (secondary) · Example Mobile · standby · 32.0 ms · quality 4.00/4.5"},
 		{pathReport{Priority: "never"}, "never · excluded"},
 		{pathReport{Priority: "backup", Error: "Update the server."}, "backup · offline · Update the server."},
 	} {

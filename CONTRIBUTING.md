@@ -2,7 +2,7 @@
 
 Run `sh check.sh` on Linux or macOS with Go 1.24 or newer, Python 3.10+, Node.js 20+ and Lua 5.1+ with `luac`. Use a host supported by the Go race detector. Go uses the standard library. The GL.iNet admin panel provides Vue 2, UCI and the authenticated RPC environment.
 
-The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.7.0 && shasum -a 256 -c SHA256SUMS)`.
+The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.8.0 && shasum -a 256 -c SHA256SUMS)`.
 
 ## Source layout
 
@@ -11,14 +11,14 @@ The script checks formatting, vets the host and Linux builds, runs race tests, r
 | `setup.sh`, `setup_linux.go`, `menu_linux.go` | Archive entry point, Linux setup, terminal and management menu |
 | `pair.go`, `enroll.go`, `identity.go`, `servers.go` | Invitation, TLS identity and profiles |
 | `view.js`, `rpc.lua`, `router_pair_linux.go` | Router dashboard and authenticated setup |
-| `main_linux.go`, `router_linux.go`, `router_watch_linux.go`, `priorities_linux.go`, `tun_linux.go` | Service lifecycle, shared client loop, router notifications, priority settings and TUN |
+| `main_linux.go`, `router_linux.go`, `router_watch_linux.go`, `isp_linux.go`, `priorities_linux.go`, `tun_linux.go` | Service lifecycle, shared client loop, router notifications, ISP names, priority settings and TUN |
 | `host_linux.go`, `pins_linux.go`, `vpn_linux.go`, `routes.sh`, `server-network.sh` | Linux client policy, WAN pins, router VPN and LAN routing, Linux server networking |
 | `bond.go`, `frame.go`, `scheduler.go`, `repair.go`, `reorder.go`, `quality.go` | Transport, packet buffers, recovery and automatic mode decisions |
 | `build.py`, `linkbond*.service`, `linkbond.init`, `linkbond.config` | Linux artifacts, router package, services and defaults |
 
 ## Go build profile
 
-Go automatically uses `default.pgo` for profile-guided optimization. Check the `-pgo` entry in `go version -m dist/linkbond-1.7.0/linkbond-linux-arm64`. To build a comparison binary, pass `-pgo=off` to `go build` with the same architecture and build flags.
+Go automatically uses `default.pgo` for profile-guided optimization. Check the `-pgo` entry in `go version -m dist/linkbond-1.8.0/linkbond-linux-arm64`. To build a comparison binary, pass `-pgo=off` to `go build` with the same architecture and build flags.
 
 The 1.7 profile combines client and server CPU samples from a Go 1.27.3 build of 1.6 on Debian 13 ARM64. To refresh it, instrument a disposable copy with `runtime/pprof` at startup and stop profiling on clean exit. Build with `-trimpath -pgo=off`. Run both ends with TUN, TLS and MPTCP over two 180 Mbps virtual WANs with 4 ms delay each way. Run two parallel TCP streams for 16 seconds in each direction in Bonded and five seconds each in Redundant. Merge the profiles with `go tool pprof -proto client.pprof server.pprof > default.pgo`. Inspect the profile for private paths and labels before adding it. Compare release binaries without instrumentation using the [performance checks](PERFORMANCE.md).
 
@@ -30,6 +30,14 @@ The 1.7 profile combines client and server CPU samples from a Go 1.27.3 build of
 4. On two virtual links, check Primary and Backup in both directions. Disconnect the primary link during a download, verify the checksum and restore the link. Check Secondary under load and confirm Never removes the link’s tunnel and routing rule. Test a 1.4 peer in both roles.
 5. Check [router VPN clients](docs/operations.md#router-vpn-clients) separately and together. Verify the peer sees the server’s exit, unrelated sockets stay on their normal routes, a lost WAN leaves the VPN online, and both fallback settings work when the server stops. Check native rules and WireGuard settings after disconnecting.
 6. Publish only the artifacts named in the release checksum file, plus `SHA256SUMS`. Never include private configuration, real network screenshots, keys or live codes.
+
+## Slate 7 upgrade to 1.8.0
+
+We upgraded an x86-64 VPS, an x86-64 Linux container and a Slate 7 (GL-BE3600, firmware 4.10.3) from 1.7.0. The router verified the VPS certificate over TLS 1.3 and negotiated `linkbond/4`. The active tunnel used the container. Both profiles, pairing files, LAN scope, priorities and native network and firewall settings matched the backups.
+
+The dashboard showed distinct operators for Ethernet and USB tethering. Both links carried traffic over MPTCP during a Wi-Fi download of the [Python 3.12.0 source archive](https://www.python.org/ftp/python/3.12.0/Python-3.12.0.tar.xz). All 20,575,020 bytes matched the direct Ethernet copy. Neither link reconnected during the transfer. Both tunnel interfaces reported zero transmit drops.
+
+**Test connection** passed. We inspected the live dashboard at 320, 390, 820 and 1366 px, changed priorities and VPN settings across tabs, then canceled and verified the saved values. With example data in the GL.iNet panel, we checked touch and keyboard navigation, device validation, setup, long provider names and offline links. A separate Linux lab used two virtual WANs and a local HTTPS responder to test ISP lookup failures and link replacement.
 
 ## Transport and routing checks for 1.7
 

@@ -24,8 +24,12 @@ function dashboard(t, config = fresh) {
       this.actions = {}
       this.switches = {}
       this.fields = {}
+      this.tabs = {}
+      this.panels = {}
       return view.render.call(this, (tag, data, children) => {
         if (tag === 'style') return ''
+        if (data?.attrs?.role === 'tab') this.tabs[children] = data
+        if (data?.attrs?.role === 'tabpanel') this.panels[data.attrs.id] = data.attrs
         if (tag === 'gl-switch') this.switches[data.attrs['aria-label']] = data
         if (tag === 'select') {
           this.fields[data.attrs.id] = data.attrs
@@ -126,6 +130,33 @@ test('adding a uniquely named server while off keeps the saved selection', async
   assert.equal(vm.config.profile, 'vps')
   assert.equal(vm.draft, null)
   assert.match(vm.text(), /Server added/)
+})
+
+test('settings tabs share a draft and return to General for a missing device', async t => {
+  const vm = dashboard(t, { ...off, links: ['wan'] })
+  function active(title) {
+    vm.text()
+    const tab = vm.tabs[title].attrs
+    assert.equal(tab['aria-selected'], 'true')
+    assert.equal(tab.tabindex, 0)
+    const visible = Object.values(vm.panels).filter(panel => !panel.hidden)
+    assert.deepEqual(visible.map(panel => panel.id), [tab['aria-controls']])
+    assert.equal(visible[0]['aria-labelledby'], tab.id)
+  }
+  active('General')
+  vm.actions['linkbond-scope']('one')
+  vm.tabs.General.on.keydown({ key: 'ArrowLeft', preventDefault() {} })
+  active('Router VPN clients')
+  vm.tabs['Link priorities'].on.click()
+  active('Link priorities')
+  vm.actions['linkbond-priority-wan']('backup')
+  await vm.refresh()
+  active('Link priorities')
+  await vm.actions.Apply()
+  active('General')
+  assert.match(vm.text(), /Choose a device or enter its IPv4 address/)
+  assert.equal(vm.draft.priorityChanges.wan, 'backup')
+  assert.equal(vm.calls.length, 0)
 })
 
 test('link edits survive polling, merge with saved links and reset to Primary', async t => {
@@ -253,16 +284,20 @@ test('single link status distinguishes standby, Never and path errors', t => {
   const totals = { tx: 0, rx: 0, txRate: 0, rxRate: 0, drops: 0, reconnects: 0 }
   const error = 'Upgrade the LinkBond server to 1.5 or later for Secondary and Backup.'
   const paths = [
-    { ...totals, name: 'wan', online: true, priority: 'primary' },
-    { ...totals, name: 'modem_1', online: true, priority: 'auto', effectivePriority: 'secondary', standby: true },
-    { ...totals, name: 'secondwan', priority: 'backup', error },
+    { ...totals, name: 'wan', online: true, priority: 'primary', isp: 'Example Fiber', rtt: 31.2, jitter: 1, mos: 4.3 },
+    { ...totals, name: 'modem_1', online: true, priority: 'auto', effectivePriority: 'secondary', standby: true, isp: 'Example Mobile' },
+    { ...totals, name: 'secondwan', priority: 'backup', isp: 'Old ISP', error },
     { ...totals, name: 'tethering', priority: 'never' }
   ]
   const status = { ...off.status, ...totals, paths, state: 'single', mode: 'redundant', since: 1, updated: 2,
     duplicates: 0, remoteDuplicates: 0 }
   const vm = dashboard(t, { ...off, enabled: true, status })
   const text = vm.text()
-  assert.match(text, /2 of 3 online.*modem_1.*Standby.*Secondary/)
+  assert.match(text, /2 of 3 online.*WAN.*Primary · Example Fiber.*modem_1.*Standby.*Secondary · Example Mobile/)
+  assert.match(text, /Example Fiber.*31.2 ms.*Quality 4.30.*modem_1.*Quality –.*Technical details/)
+  assert.doesNotMatch(text, /Old ISP/)
+  delete paths[0].isp
+  assert.doesNotMatch(vm.text(), /Example Fiber|Primary ·/)
   assert.match(text, /Upgrade the LinkBond server.*Technical details/)
   assert.match(text, /Tethering.*Never.*Excluded from LinkBond/)
   assert.equal(text.match(/Retrying/g).length, 1)

@@ -53,9 +53,9 @@ func openTunnel(server bool) (*os.File, error) {
 	return f, nil
 }
 
-func dialWAN(ctx context.Context, wan uplink, address string) (net.Conn, error) {
+func dialWAN(ctx context.Context, wan uplink, address string, multipath bool) (net.Conn, error) {
 	d := net.Dialer{Timeout: 6 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(wan.Source)}}
-	d.SetMultipathTCP(true)
+	d.SetMultipathTCP(multipath)
 	d.Control = func(_, _ string, raw syscall.RawConn) error {
 		var sockErr error
 		if err := raw.Control(func(fd uintptr) {

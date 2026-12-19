@@ -8,7 +8,7 @@ For example, use hotel Wi-Fi and a phone’s cellular connection together. A sin
 
 [Download LinkBond](https://github.com/yannelli/linkbond/releases/latest) · [Guided setup](#how-do-i-set-it-up) · [Compare alternatives](docs/speedify-openmptcprouter-alternatives.md) · [Modes](#which-mode-should-i-use) · [Link priorities](#how-do-i-set-link-priorities) · [Router VPNs](#can-i-run-a-router-vpn-over-linkbond) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
 
-<p align="center"><img src="docs/assets/dashboard.png" width="960" alt="LinkBond dashboard showing live traffic, two online connections and Balanced mode with example data"></p>
+<p align="center"><img src="docs/assets/dashboard.png" width="960" alt="LinkBond dashboard comparing speeds, providers, delay and quality on two online connections"></p>
 
 ## What do I need?
 
@@ -23,11 +23,11 @@ For example, use hotel Wi-Fi and a phone’s cellular connection together. A sin
 | Linux client | The same Linux platforms with systemd, TUN and `iproute2`. Each connection needs a distinct IPv4 address and a default route. |
 | Linux processors | x86-64 (Intel/AMD), ARM64 and ARMv7. The installer picks the binary automatically. |
 
-We [tested LinkBond 1.7.0 on a Slate 7](CONTRIBUTING.md#slate-7-upgrade-to-170) with Ethernet and USB tethering. Both links carried traffic during a 20.6 MB Wi-Fi download that matched the direct Ethernet copy byte for byte. In a separate [test with two virtual links](PERFORMANCE.md#recovery-and-compatibility), an upload and a download each continued through an 8.5-second outage on one link. The dashboard previews use example data.
+We [tested LinkBond 1.8.0 on a Slate 7](CONTRIBUTING.md#slate-7-upgrade-to-180) with Ethernet and USB tethering. Both links carried traffic during a 20.6 MB Wi-Fi download that matched the direct Ethernet copy byte for byte. In a separate [test with two virtual links](PERFORMANCE.md#recovery-and-compatibility), an upload and a download each continued through an 8.5-second outage on one link. The dashboard previews use example data.
 
 ## How do I set it up?
 
-On a Mac or Linux computer, [download `linkbond-1.7.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.7.0/linkbond-1.7.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
+On a Mac or Linux computer, [download `linkbond-1.8.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.8.0/linkbond-1.8.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
 
 ```sh
 sh setup.sh
@@ -87,7 +87,9 @@ LinkBond routes public IPv4 traffic. By default, local networks, IPv6 and guest 
 | **Bonded (Max Speed)** | Downloads and uploads. A slow second connection may contribute little or even reduce speed. |
 | **Redundant** | Calls or remote sessions when reliability matters more than data usage. It tries to send each packet on each active link. |
 
-On the router, choose a mode and click **Apply**. To add another server, turn off LinkBond, choose **Add server** and use the new server’s code. Select the server and click **Apply** to switch. A server change reconnects the tunnel. A mode change keeps the current session.
+On the router, open **Connection settings → General**, choose a mode and click **Apply**. **Apply** saves changes across all tabs and **Cancel** discards them.
+
+To add another server, turn off LinkBond, choose **Add server** and use the new server’s code. Select the server and click **Apply** to switch. A server change reconnects the tunnel. A mode change keeps the current session.
 
 On Linux, run `sudo linkbond setup` again to see status, switch modes or disconnect. [How routing, quality scores and fallback work](docs/operations.md)
 
@@ -128,6 +130,10 @@ An active GL.iNet WireGuard client pauses LinkBond unless you select WireGuard. 
 ### Can I combine home broadband and 5G for one download?
 
 Yes. Connect both services as active internet connections on the router or Linux computer. In Bonded mode, LinkBond can split packets from one download across both. The slower link’s delay and the server’s bandwidth affect the result. [See tests with equal and mismatched links](PERFORMANCE.md#two-simulated-wans).
+
+### Which ISP is each connection using?
+
+Starting in 1.8, **Internet connections** on the Slate 7 and `sudo linkbond status` on Linux show the network operator beside each online link’s priority when available. [How LinkBond looks up ISP names](docs/operations.md#isp-names)
 
 ### How much CPU does LinkBond use?
 

@@ -42,6 +42,12 @@ On Linux, check `sudo linkbond status`, `systemctl status linkbond` and `journal
 
 The wizard suggests a server IPv4 address using `https://ip.openmptcprouter.com`. The Linux connection check and the router’s **Test connection** use the same site through the tunnel. For a private server address, the public exit can differ. The router test covers the router’s path. Check a selected LAN device separately.
 
+### ISP names
+
+Starting in 1.8, the client looks up each online uplink’s network operator with a direct HTTPS request to `https://ipinfo.io/org`. The request uses that interface and its IPv4 source address, so IPinfo sees the individual WAN’s public address. The name can differ from the retail ISP, especially for resellers and roaming connections.
+
+The client keeps the name in memory for an hour per path. A change of interface, source address or gateway starts a new lookup when the path comes online. A failed request leaves the name blank for 15 minutes. The lookup runs separately from tunnel traffic and stops waiting after five seconds. The dashboard and `linkbond status` read `paths[].isp` from the local status file. Offline and excluded links omit the field.
+
 ## Link priorities
 
 [Choose a priority](../README.md#how-do-i-set-link-priorities) for each router WAN or Linux interface. Priorities follow the link name across reboots, address changes and server switches. A new name defaults to Primary. For Automatic, names starting with `modem` or `tethering`, and Linux cellular names such as `wwan0`, use Secondary. The GL.iNet `wwan` Wi-Fi repeater uses Primary. LinkBond cannot tell whether a Wi-Fi network is a metered hotspot.
@@ -51,6 +57,10 @@ The router stores overrides in the UCI option `linkbond.main.priorities`, for ex
 Each end schedules its own outgoing traffic. A growing queue, excess unacknowledged data or rising delay on all working primary links lets Secondary help. Backup stays on standby until the higher priorities disconnect, stop responding or stop delivering data. Healthy higher priorities take over again automatically. A standby link exchanges heartbeats and stays online. Never closes that link’s tunnel connection and removes its server route. These rules affect only LinkBond. Native routing, including fallback when all links are excluded, can use any interface.
 
 ## How to read the dashboard
+
+On the Slate 7, **Internet connections** shows each link’s state, priority, provider when available, download and upload rates, round-trip delay and estimated voice quality. Open **Technical details** for jitter, transport and reconnect counts. Point at the traffic chart, tap it or use the arrow keys to inspect a sample.
+
+In **Connection settings**, use **General** for the server, mode and devices. **Link priorities** and **Router VPN clients** have their own tabs. **Apply** saves edits across all three tabs. **Cancel** discards them.
 
 - **Balanced (Auto)** starts in Bonded. With at least two active paths, it switches to Redundant after every active path scores below 3.6 for six seconds. It returns to Bonded when one path holds 4.0 or higher for 20 seconds. A late heartbeat interrupts the recovery timer. With one connection, traffic uses that link alone.
 - **Estimated MOS** approximates conversational quality to the server on a scale of 1 to 4.5. A simplified G.107 model uses heartbeat delay, jitter, a 10 ms packet interval and a 20 ms base buffer. Each reply over 400 ms among the last 20 adds five percentage points to the late estimate. TCP retransmissions can hide actual loss. A dash means no recent measurement.

@@ -454,6 +454,9 @@ func (p pathReport) status() string {
 	case !p.Online:
 		text += " · offline"
 	default:
+		if p.ISP != "" {
+			text += " · " + p.ISP
+		}
 		if p.Standby {
 			text += " · standby"
 		}
