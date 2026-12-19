@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.9.0
+
+- Compare direct download and upload speeds on one or each active uplink with the live LinkBond tunnel from the [Slate 7 dashboard](README.md#how-do-i-compare-uplink-speeds). The test uses Cloudflare and keeps the current mode and priorities.
+
 ## 1.8.0
 
 - Compare download, upload, delay and estimated voice quality on the Slate 7 dashboard. Inspect the traffic chart by touch, mouse or keyboard.

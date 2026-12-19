@@ -68,6 +68,14 @@ In **Connection settings**, use **General** for the server, mode and devices. **
 - **Redundant** attempts to send copies on all links that their priorities allow. If a queue is full it waits up to 250 ms. When another connection accepted the packet and all waiting paths have been silent for two seconds, the wait drops to 4 ms. A slow queue can skip copies until it drains to half capacity.
 - **Traffic** counts unique inner IPv4 bytes. Individual connection totals include copies and retries. The chart covers up to a minute while open. A skipped copy is a queue rejection. For kernel drops before LinkBond reads a packet, use `ip -s link show tunbond` at each end.
 
+### Speed test
+
+The Slate 7 runs the [speed comparison](../README.md#how-do-i-compare-uplink-speeds) on demand. It measures a single HTTPS stream from the router, so Wi-Fi between your browser and the router is outside the measurement. The authenticated `speed` call accepts an active device or `tunbond` and one direction. Direct tests skip offline, standby and Never links. The tunnel test uses the current mode and priorities. A Secondary link can help under load and return to standby without canceling the comparison. LinkBond leaves the routing tables, server selection and other devices’ connections in place.
+
+Each direction starts with a zero-byte HTTPS request, then requests or sends 100 KB and increases the sample size up to twice more. The first sample lasting at least one second, or the last completed sample, determines the rate. The router divides payload bits by elapsed time, including the HTTP round trip. Download uses `https://speed.cloudflare.com/__down` and upload sends generated zero bytes to `https://speed.cloudflare.com/__up`. Cloudflare sees the direct uplink’s public address or the server exit address. The service may choose different locations for those addresses.
+
+Each direction has a seven-second deadline and a maximum of 11.1 MB of test payload. A single direct link plus the tunnel can use 44.4 MB. Each additional direct link adds up to 22.2 MB. Account for tunnel headers, retries and redundant copies separately. If the connection changes, start a new comparison. This short test estimates throughput under current conditions. It does not predict the sum of the individual speeds.
+
 ## Upgrade or remove LinkBond
 
 Upgrade the server first. Version 1.5 negotiates `linkbond/4` for priorities and still accepts `linkbond/3` from earlier versions. A 1.5 client can use Primary and Never with an older server. It leaves Secondary and Backup links disconnected and displays an upgrade message because the older server cannot enforce those priorities on downloads.

@@ -2,7 +2,7 @@
 
 Run `sh check.sh` on Linux or macOS with Go 1.24 or newer, Python 3.10+, Node.js 20+ and Lua 5.1+ with `luac`. Use a host supported by the Go race detector. Go uses the standard library. The GL.iNet admin panel provides Vue 2, UCI and the authenticated RPC environment.
 
-The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.8.0 && shasum -a 256 -c SHA256SUMS)`.
+The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.9.0 && shasum -a 256 -c SHA256SUMS)`.
 
 ## Source layout
 
@@ -10,7 +10,7 @@ The script checks formatting, vets the host and Linux builds, runs race tests, r
 | --- | --- |
 | `setup.sh`, `setup_linux.go`, `menu_linux.go` | Archive entry point, Linux setup, terminal and management menu |
 | `pair.go`, `enroll.go`, `identity.go`, `servers.go` | Invitation, TLS identity and profiles |
-| `view.js`, `rpc.lua`, `router_pair_linux.go` | Router dashboard and authenticated setup |
+| `view.js`, `rpc.lua`, `router_pair_linux.go`, `speed_linux.go` | Router dashboard, authenticated setup and per-interface speed tests |
 | `main_linux.go`, `router_linux.go`, `router_watch_linux.go`, `isp_linux.go`, `priorities_linux.go`, `tun_linux.go` | Service lifecycle, shared client loop, router notifications, ISP names, priority settings and TUN |
 | `host_linux.go`, `pins_linux.go`, `vpn_linux.go`, `routes.sh`, `server-network.sh` | Linux client policy, WAN pins, router VPN and LAN routing, Linux server networking |
 | `bond.go`, `frame.go`, `scheduler.go`, `repair.go`, `reorder.go`, `quality.go` | Transport, packet buffers, recovery and automatic mode decisions |
@@ -18,7 +18,7 @@ The script checks formatting, vets the host and Linux builds, runs race tests, r
 
 ## Go build profile
 
-Go automatically uses `default.pgo` for profile-guided optimization. Check the `-pgo` entry in `go version -m dist/linkbond-1.8.0/linkbond-linux-arm64`. To build a comparison binary, pass `-pgo=off` to `go build` with the same architecture and build flags.
+Go automatically uses `default.pgo` for profile-guided optimization. Check the `-pgo` entry in `go version -m dist/linkbond-1.9.0/linkbond-linux-arm64`. To build a comparison binary, pass `-pgo=off` to `go build` with the same architecture and build flags.
 
 The 1.7 profile combines client and server CPU samples from a Go 1.27.3 build of 1.6 on Debian 13 ARM64. To refresh it, instrument a disposable copy with `runtime/pprof` at startup and stop profiling on clean exit. Build with `-trimpath -pgo=off`. Run both ends with TUN, TLS and MPTCP over two 180 Mbps virtual WANs with 4 ms delay each way. Run two parallel TCP streams for 16 seconds in each direction in Bonded and five seconds each in Redundant. Merge the profiles with `go tool pprof -proto client.pprof server.pprof > default.pgo`. Inspect the profile for private paths and labels before adding it. Compare release binaries without instrumentation using the [performance checks](PERFORMANCE.md).
 
@@ -30,6 +30,16 @@ The 1.7 profile combines client and server CPU samples from a Go 1.27.3 build of
 4. On two virtual links, check Primary and Backup in both directions. Disconnect the primary link during a download, verify the checksum and restore the link. Check Secondary under load and confirm Never removes the link’s tunnel and routing rule. Test a 1.4 peer in both roles.
 5. Check [router VPN clients](docs/operations.md#router-vpn-clients) separately and together. Verify the peer sees the server’s exit, unrelated sockets stay on their normal routes, a lost WAN leaves the VPN online, and both fallback settings work when the server stops. Check native rules and WireGuard settings after disconnecting.
 6. Publish only the artifacts named in the release checksum file, plus `SHA256SUMS`. Never include private configuration, real network screenshots, keys or live codes.
+
+## Speed comparison in 1.9.0
+
+We upgraded a Slate 7 (GL-BE3600, firmware 4.10.3) and two x86-64 servers from 1.8.0. The router kept its VPS profile, Balanced mode, priorities and LAN scope. The other server passed a separate TLS 1.3 check with `linkbond/4`.
+
+The live dashboard tested Ethernet and USB tethering directly, then the VPS tunnel. Both links carried tunnel traffic. A second run with only tethering selected made four measurements: tethering download and upload, then tunnel download and upload. The fastest direct link beat the tunnel for both directions in both runs. Neither link reconnected. Routes, rules, pairing files and saved settings matched the pretest values. We checked the results layout at 320, 390, 820 and 1366 px.
+
+In a Debian 13 ARM64 VM we ran a client and server in separate network namespaces, with two 25 Mbps WANs and 4 ms of delay each way. A local HTTPS responder verified the source of each download and upload. Direct downloads measured 23.8 Mbps on each WAN and the live tunnel measured 33.6 Mbps. Direct uploads measured 23.7 and 23.5 Mbps, compared with 43.6 Mbps through the tunnel. These figures describe one simulated run.
+
+We checked the payload limits, overlapping requests, an unavailable interface, HTTP 429, a stalled response and the seven-second deadline. The client’s routes and rules matched before and after the comparison. Shutdown removed the tunnel and LinkBond policy.
 
 ## Slate 7 upgrade to 1.8.0
 

@@ -6,7 +6,7 @@ LinkBond combines two or more internet connections through a Linux server you co
 
 For example, use hotel Wi-Fi and a phone’s cellular connection together. A single download can use both links. If the Wi-Fi drops, the download can continue over cellular with the same public IPv4 address.
 
-[Download LinkBond](https://github.com/yannelli/linkbond/releases/latest) · [Guided setup](#how-do-i-set-it-up) · [Compare alternatives](docs/speedify-openmptcprouter-alternatives.md) · [Modes](#which-mode-should-i-use) · [Link priorities](#how-do-i-set-link-priorities) · [Router VPNs](#can-i-run-a-router-vpn-over-linkbond) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
+[Download LinkBond](https://github.com/yannelli/linkbond/releases/latest) · [Guided setup](#how-do-i-set-it-up) · [Speed test](#how-do-i-compare-uplink-speeds) · [Compare alternatives](docs/speedify-openmptcprouter-alternatives.md) · [Modes](#which-mode-should-i-use) · [Link priorities](#how-do-i-set-link-priorities) · [Router VPNs](#can-i-run-a-router-vpn-over-linkbond) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
 
 <p align="center"><img src="docs/assets/dashboard.png" width="960" alt="LinkBond dashboard comparing speeds, providers, delay and quality on two online connections"></p>
 
@@ -23,11 +23,11 @@ For example, use hotel Wi-Fi and a phone’s cellular connection together. A sin
 | Linux client | The same Linux platforms with systemd, TUN and `iproute2`. Each connection needs a distinct IPv4 address and a default route. |
 | Linux processors | x86-64 (Intel/AMD), ARM64 and ARMv7. The installer picks the binary automatically. |
 
-We [tested LinkBond 1.8.0 on a Slate 7](CONTRIBUTING.md#slate-7-upgrade-to-180) with Ethernet and USB tethering. Both links carried traffic during a 20.6 MB Wi-Fi download that matched the direct Ethernet copy byte for byte. In a separate [test with two virtual links](PERFORMANCE.md#recovery-and-compatibility), an upload and a download each continued through an 8.5-second outage on one link. The dashboard previews use example data.
+We [tested LinkBond 1.9.0 on a Slate 7](CONTRIBUTING.md#speed-comparison-in-190) with Ethernet and USB tethering. Both links carried traffic, but the fastest direct connection beat the tunnel. In a lab with two 25 Mbps links, the tunnel reached 33.6 Mbps down and 43.6 Mbps up. In a separate [test with two virtual links](PERFORMANCE.md#recovery-and-compatibility), an upload and a download each continued through an 8.5-second outage on one link. The dashboard previews use example data.
 
 ## How do I set it up?
 
-On a Mac or Linux computer, [download `linkbond-1.8.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.8.0/linkbond-1.8.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
+On a Mac or Linux computer, [download `linkbond-1.9.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.9.0/linkbond-1.9.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
 
 ```sh
 sh setup.sh
@@ -78,6 +78,14 @@ Choose a mode, confirm the settings and paste the code. Use the arrow keys and E
 On a router, choose **Test connection**. On Linux, run `sudo linkbond status`. Open [the IPv4 check](https://ip.openmptcprouter.com) on a connected device to check its actual exit. With a public VPS, the result should be the VPS address. A device with Ethernet and Wi-Fi may prefer another network.
 
 LinkBond routes public IPv4 traffic. By default, local networks, IPv6 and guest Wi-Fi keep their usual routes. The Linux client also leaves SSH on port 22 and existing routes to specific networks alone. If all paths fail, LAN devices and the Linux client return to normal routing.
+
+## How do I compare uplink speeds?
+
+On a connected Slate 7, open **Applications → LinkBond → Speed test**. Leave **Each active link** selected, or choose one uplink to compare with LinkBond. Select **Start test**. The router measures download and upload speeds directly on each selected uplink, then through the live tunnel. **Stop** finishes the current measurement and skips the rest.
+
+<p align="center"><img src="docs/assets/speed-test.png" width="860" alt="Example download and upload results for Ethernet, tethering and the combined LinkBond tunnel"></p>
+
+Compare the **LinkBond** row with your fastest direct link. Your current mode, priorities, server and other traffic affect the result. With two direct links and the tunnel, the test uses up to 66.6 MB of payload plus overhead and extra copies. [How the test measures speed](docs/operations.md#speed-test)
 
 ## Which mode should I use?
 

@@ -31,9 +31,21 @@ const css = `
 .lb [hidden] { display:none }
 .lb .lb-icon { width:18px; height:18px; vertical-align:-4px; margin-right:6px; flex-shrink:0 }
 .lb .lb-status { flex:1 1 260px; min-width:0 }
-.lb .lb-status .lb-note { margin-left:18px }
+.lb .lb-status .lb-large { padding-inline-start:18px; text-indent:-18px }
+.lb .lb-status .lb-note { margin-inline-start:18px }
 .lb .lb-actions > .lb-row { gap:10px }
-.lb .lb-actions > .lb-button + .lb-row { border-inline-start:1px solid var(--divider); padding-inline-start:20px }
+.lb .lb-actions > .lb-tests + .lb-row { border-inline-start:1px solid var(--divider); padding-inline-start:20px }
+.lb .lb-compare .lb-field { display:flex; flex-wrap:wrap; align-items:center; gap:6px 16px }
+.lb .lb-compare .lb-field label { margin:0 }
+.lb .lb-compare .el-input { width:auto; max-width:100% }
+.lb .lb-results { width:100%; table-layout:fixed; border-collapse:collapse; margin-top:8px }
+.lb .lb-results tr > * { text-align:start; padding:6px 0; vertical-align:top }
+.lb .lb-results tr > * + * { padding-inline-start:16px }
+.lb .lb-results thead, .lb .lb-results tbody th { color:var(--lb-muted) }
+.lb .lb-results tbody tr:last-child > * { border-top:1px solid var(--divider); font-weight:600; color:var(--text-title); padding-top:10px }
+.lb .lb-isp { font-size:12px; font-weight:400; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.lb .lb-track { background:var(--divider); margin-top:4px }
+.lb .lb-track, .lb .lb-track > div { height:5px; border-radius:3px }
 .lb .lb-tabs { display:flex; gap:24px; margin:8px 0 20px; border-bottom:1px solid var(--divider) }
 .lb .lb-tab { font:inherit; color:var(--lb-muted); background:none; border:0; border-bottom:3px solid transparent; padding:10px 0; margin-bottom:-1px; min-height:44px; cursor:pointer }
 .lb .lb-tab:hover { color:var(--text-title); border-color:var(--divider) }
@@ -108,7 +120,15 @@ const css = `
   .lb .lb-link .lb-header strong { font-size:15px }
   .lb .lb-save .lb-muted { flex-basis:100% }
   .lb .lb-save .lb-button { flex:1; min-width:0 }
-  .lb .lb-actions > .lb-button + .lb-row { border:0; padding:0 }
+  .lb .lb-connection { display:grid; grid-template-columns:minmax(0,1fr) auto }
+  .lb .lb-connection .lb-actions { display:contents }
+  .lb .lb-actions > .lb-tests { grid-column:1/-1; margin:0 }
+  .lb .lb-actions > .lb-tests + .lb-row { grid-area:1/2; border:0; padding:0 }
+  .lb .lb-tests .lb-button { flex:1; padding-inline:6px }
+  .lb .lb-compare .lb-field { flex:1 1 130px }
+  .lb .lb-compare .lb-header { align-items:flex-end; gap:8px }
+  .lb .lb-results { font-size:13px }
+  .lb .lb-results tr > * + * { padding-inline-start:6px }
   .lb .lb-rates > div + div { padding-inline-start:12px }
   .lb .lb-link .lb-stats { gap:4px }
   .lb .lb-link .lb-stats .lb-muted { font-size:12px }
@@ -185,9 +205,45 @@ function speedValue(h, bytes) {
   return [value + ' ', h('small', unit)]
 }
 
-function button(h, label, click, disabled, primary, loading) {
+function speedPaths(status) {
+  if (!Array.isArray(status.paths)) return []
+  return status.paths.filter(p => p.device && p.online && p.priority !== 'never')
+}
+
+function sameSpeedPaths(a, b) {
+  const paths = speedPaths(a), previous = speedPaths(b)
+  return paths.length === previous.length && paths.every((p, i) => {
+    const old = previous[i]
+    return p.device === old.device && p.name === old.name && p.priority === old.priority && p.reconnects === old.reconnects
+  })
+}
+
+function speedTable(h, rows, paths) {
+  const column = (direction, color) => {
+    const peak = Math.max(...rows.map(row => typeof row[direction] === 'number' ? row[direction] : 0))
+    return row => {
+      const value = row[direction]
+      if (typeof value !== 'number') return h('td', [muted(h, value || '–')])
+      const mbps = value * 8 / 1000000
+      return h('td', [(mbps < 0.1 ? '<0.1' : mbps.toFixed(1)) + ' Mbps',
+        h('div', { class: 'lb-track' }, [h('div', { style: { width: 100 * value / peak + '%', background: color } })])])
+    }
+  }
+  const download = column('download', colors.rx)
+  const upload = column('upload', colors.tx)
+  return h('table', { class: 'lb-results', attrs: { 'aria-label': 'Speed comparison' } }, [
+    h('thead', [h('tr', ['Path', 'Download', 'Upload'].map(title => h('th', { attrs: { scope: 'col' } }, title)))]),
+    h('tbody', rows.map(row => {
+      const path = paths.find(p => p.device === row.device)
+      const name = path && path.isp ? [row.name, h('div', { class: 'lb-isp', attrs: { title: path.isp } }, path.isp)] : row.name
+      return h('tr', { key: row.device }, [h('th', { attrs: { scope: 'row' } }, name), download(row), upload(row)])
+    }))
+  ])
+}
+
+function button(h, label, click, disabled, primary, loading, attrs) {
   return h('gl-button', {
-    class: 'lb-button', props: { type: primary ? 'primary' : 'default', disabled, loading }, on: { click }
+    key: label, class: 'lb-button', attrs, props: { type: primary ? 'primary' : 'default', disabled, loading }, on: { click }
   }, label)
 }
 
@@ -226,7 +282,8 @@ module.exports = {
   data() {
     return {
       config: null, unavailable: false, draft: null, pending: '', notice: '', result: '', tab: 'general',
-      adding: false, setup: false, waiting: '', history: [], hover: null, timer: null, generation: 0
+      adding: false, setup: false, waiting: '', history: [], hover: null, timer: null, generation: 0,
+      speedOpen: false, speedDevice: '', speed: null
     }
   },
   mounted() {
@@ -244,11 +301,20 @@ module.exports = {
     stopPolling() {
       clearTimeout(this.timer)
       this.generation++
+      this.invalidateSpeed()
     },
     focus(ref) {
       this.$nextTick(() => {
         if (this.$refs[ref]) this.$refs[ref].focus()
       })
+    },
+    invalidateSpeed() {
+      this.speedDevice = ''
+      this.speed = null
+      if (this.pending === 'speed') {
+        this.pending = ''
+        this.speed = { message: 'The connection changed. Run the test again.' }
+      }
     },
     invalidateResult() {
       this.result = ''
@@ -280,10 +346,13 @@ module.exports = {
         }
         const vpnChanged = config.tailscale !== old.tailscale || config.wireguard !== old.wireguard || config.vpnFallback !== old.vpnFallback
         if (vpnChanged && this.notice === savedNotice) this.notice = ''
-        if (!sameSession || s.state !== previous.state || config.enabled !== old.enabled ||
-            config.profile !== old.profile || config.client !== old.client || config.mode !== old.mode ||
-            vpnChanged || !samePriorities(config.priorities, old.priorities)) {
-          this.invalidateResult()
+        const changed = !sameSession || config.enabled !== old.enabled || config.profile !== old.profile ||
+          config.client !== old.client || config.mode !== old.mode || vpnChanged || !samePriorities(config.priorities, old.priorities)
+        if (changed || s.state !== previous.state) this.invalidateResult()
+        if ((this.speed || this.speedDevice) && (changed || !online.includes(s.state) || s.mode !== previous.mode || !sameSpeedPaths(s, previous))) {
+          this.invalidateSpeed()
+        } else if (this.pending !== 'speed' && this.speedDevice && !speedPaths(s).some(p => p.device === this.speedDevice && !p.standby)) {
+          this.speedDevice = ''
         }
         if (this.waiting && config.paired && s.servers && typeof s.servers[this.waiting] === 'string') {
           this.waiting = ''
@@ -296,6 +365,7 @@ module.exports = {
       } catch {
         if (generation !== this.generation) return
         this.invalidateResult()
+        this.invalidateSpeed()
         this.unavailable = true
       }
       this.timer = setTimeout(this.refresh, 2000)
@@ -445,6 +515,77 @@ module.exports = {
         ])
       ])
     },
+    async startSpeed(paths, selected) {
+      if (this.pending || !selected.length) return
+      const { since, profile } = this.config.status
+      const rows = [...selected, { name: 'LinkBond', device: 'tunbond' }].map(p => ({
+        name: linkName(p.name), device: p.device, download: null, upload: null
+      }))
+      const run = this.speed = { paths, rows, stopping: false, message: '' }
+      this.pending = 'speed'
+      let step = 0, failed = false
+      try {
+        for (const row of rows) {
+          for (const direction of ['download', 'upload']) {
+            run.message = `${++step} of ${rows.length * 2} · ${row.name} ${direction}`
+            const result = await this.request('speed', { device: row.device, direction, since, profile })
+            if (this.speed !== run) return
+            if (result.stop) {
+              run.rows = []
+              run.message = result.message
+              return
+            }
+            const bytes = result.bytesPerSecond
+            if (result.ok && Number.isFinite(bytes) && bytes > 0) row[direction] = bytes
+            else {
+              row[direction] = result.message || 'Failed'
+              failed = true
+            }
+            if (run.stopping) {
+              run.message = 'Test stopped.'
+              return
+            }
+          }
+        }
+        run.message = failed ? 'Some measurements failed. Try again.' : 'Test complete.'
+      } catch {
+        run.message = 'Could not finish the speed test. Try again.'
+      } finally {
+        if (this.speed === run) this.pending = ''
+      }
+    },
+    speedPanel(h, ready) {
+      const run = this.speed
+      const running = this.pending === 'speed'
+      const onlinePaths = speedPaths(this.config.status)
+      const paths = running ? run.paths : onlinePaths.filter(p => !p.standby)
+      const selected = paths.filter(p => !this.speedDevice || p.device === this.speedDevice)
+      const choices = { all: 'Each active link' }
+      for (const path of paths) choices[path.device] = linkName(path.name)
+      const choose = device => {
+        this.speedDevice = device === 'all' ? '' : device
+        this.speed = null
+      }
+      const stop = () => {
+        run.stopping = true
+        run.message = 'Stopping after this measurement…'
+      }
+      const direct = selected.length === 1 ? linkName(selected[0].name) : 'each active link'
+      const budget = (22.2 * (selected.length + 1)).toFixed(1)
+      return h('div', { class: 'lb-rule lb-compare' }, [
+        h('div', { class: 'lb-header' }, [
+          paths.length > 1 ? select(h, 'linkbond-speed-device', 'Compare with LinkBond', this.speedDevice || 'all',
+            choices, choose, !!this.pending) : h('strong', paths.length ? 'Compare ' + linkName(paths[0].name) + ' with LinkBond' : 'Speed test'),
+          running ? button(h, 'Stop', stop, run.stopping) :
+            button(h, 'Start test', () => this.startSpeed(paths, selected), !ready || !selected.length || !!this.pending, true)
+        ]),
+        h('div', { class: 'lb-note' }, this.draft ? 'Apply or cancel your changes to run a speed test.' : !ready || !selected.length ?
+          'Connect LinkBond with an active link to run a speed test.' :
+          `The router tests ${direct} directly, then LinkBond in your current mode. One stream to Cloudflare, up to ${budget} MB plus tunnel overhead and extra copies.`),
+        h('div', { attrs: { role: 'status' }, class: { 'lb-note': !!run } }, run && run.message),
+        run && run.rows && run.rows.length ? speedTable(h, run.rows, onlinePaths) : null
+      ])
+    },
     controls(h, settings, servers, selected, heading) {
       const { enabled, profile, mode, status: s, setupError } = this.config
       const state = connection(this.config)
@@ -467,19 +608,25 @@ module.exports = {
       const toggle = value => this.submit('toggle', value, value ? settings : saved(this.config))
       const color = connected ? colors.good : state === 'error' ? colors.bad : enabled ? colors.waiting : 'var(--text-weak)'
       return h('div', [
-        h('div', { class: 'lb-header' }, [
+        h('div', { class: enabled ? 'lb-header lb-connection' : 'lb-header' }, [
           h('div', { class: 'lb-status', attrs: { role: 'status' } }, [
             heading([dot(h, color), connected ? 'Connected to ' + (servers[profile] || s.server) : titles[state] || 'Waiting for status…']),
             setupError || (state === 'off' && !selected) ? null : h('div', { class: 'lb-note' },
-              this.setup && connected ? 'Run the test to check that internet traffic goes through this server.' : messages[state] || s.message)
+              this.setup && connected ? 'Choose Test connection to check that internet traffic goes through this server.' : messages[state] || s.message)
           ]),
           h('div', { class: 'lb-row lb-actions' }, [
-            enabled ? button(h, 'Test connection', () => this.submit('test', true, settings),
-              busy || !connected || !selected || !!this.draft, this.setup, this.pending === 'test') : null,
+            enabled ? h('div', { class: 'lb-row lb-tests' }, [
+              button(h, 'Test connection', () => this.submit('test', true, settings),
+                busy || !connected || !selected || !!this.draft, this.setup, this.pending === 'test'),
+              button(h, 'Speed test', () => { this.speedOpen = !this.speedOpen }, busy, false, false,
+                { 'aria-expanded': String(this.speedOpen), 'aria-controls': 'linkbond-speed' })
+            ]) : null,
             switchControl(h, 'Enable LinkBond', enabled, toggle, disabled)
           ])
         ]),
         h('div', { attrs: { role: 'status' }, class: { 'lb-alert': !!this.result } }, this.result),
+        enabled ? h('div', { attrs: { id: 'linkbond-speed' } }, [this.speedOpen ?
+          this.speedPanel(h, connected && selected && !!s.since && !this.draft) : null]) : null,
         setupError ? h('div', { class: 'lb-alert', attrs: { role: 'alert' } }, setupError) : null,
         this.notice && (setupError || !Object.keys(servers).length) ? h('div', { class: 'lb-alert', attrs: { role: 'alert' } }, this.notice) : null
       ])

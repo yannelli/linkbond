@@ -231,6 +231,41 @@ local function active_status()
     end
 end
 
+local function speed_paths(s, device)
+    if not s or type(s.paths) ~= 'table' then return end
+    local paths, allowed = {}, false
+    for _, path in ipairs(s.paths) do
+        if path.online and path.priority ~= 'never' then
+            if not path.standby and (device == 'tunbond' or path.device == device) then allowed = true end
+            paths[#paths + 1] = table.concat({path.name, path.device, path.priority, path.reconnects}, ':')
+        end
+    end
+    if allowed then return table.concat(paths, ',') end
+end
+
+function M.speed(p)
+    local changed = {ok = false, stop = true, message = 'The connection changed. Run the speed test again.'}
+    if type(p) ~= 'table' or not valid_link(p.device) or (p.direction ~= 'download' and p.direction ~= 'upload') then
+        return {ok = false, stop = true, message = 'Choose an active link and a test direction.'}
+    end
+    local s, config = active_status()
+    local paths = speed_paths(s, p.device)
+    if not paths or not s.since or s.since ~= p.since or s.profile ~= p.profile then return changed end
+    local proc = ngx.pipe.spawn({ '/usr/bin/linkbond', 'router-speed', p.device, p.direction }, { stdout_read_timeout = 9000 })
+    if not proc then return {ok = false, stop = true, message = 'Could not start the speed test.'} end
+    local data = proc:stdout_read_all()
+    local ok = proc:wait()
+    local current, saved = active_status()
+    if speed_paths(current, p.device) ~= paths or current.since ~= s.since or current.profile ~= s.profile
+        or current.server ~= s.server or current.mode ~= s.mode or saved.mode ~= config.mode then return changed end
+    if data and data:match('^busy%s*$') then
+        return {ok = false, stop = true, message = 'Another test or setup is running. Try again later.'}
+    end
+    local rate = tonumber(data)
+    if not ok or not rate or rate <= 0 then return {ok = false, message = 'Could not measure this transfer.'} end
+    return {ok = true, bytesPerSecond = rate}
+end
+
 function M.test()
     local s, config = active_status()
     if not s then

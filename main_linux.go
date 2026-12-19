@@ -13,7 +13,7 @@ import (
 	"syscall"
 )
 
-const version = "1.8.0"
+const version = "1.9.0"
 
 func serve(ctx context.Context) error {
 	dir := os.Getenv("CREDENTIALS_DIRECTORY")
@@ -66,6 +66,9 @@ func serve(ctx context.Context) error {
 func run(ctx context.Context) error {
 	if len(os.Args) >= 2 && os.Args[1] == "setup" {
 		return runSetup(ctx, os.Args[2:])
+	}
+	if len(os.Args) == 4 && os.Args[1] == "router-speed" {
+		return routerSpeed(ctx, os.Args[2], os.Args[3])
 	}
 	if len(os.Args) != 2 {
 		return errors.New("use linkbond setup [server|client], status, version, keygen, server, client or router")

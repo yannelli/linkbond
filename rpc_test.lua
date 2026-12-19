@@ -48,16 +48,21 @@ io.open = function(path)
         return { close = function() end, read = function() return 'status' end }
     end
 end
-local calls, during_test = 0
+local calls, during_test, speed_args, speed_output = 0
 ngx = { pipe = { spawn = function(argv)
     calls = calls + 1
     local test = argv[1] == '/usr/bin/curl'
-    if not test then assert(#argv == 2 and argv[2] == 'router-pair') end
+    local speed = argv[2] == 'router-speed'
+    if speed then speed_args = table.concat(argv, ' ')
+    elseif not test then assert(#argv == 2 and argv[2] == 'router-pair') end
     return {
         write = function(_, data) assert(data == 'request\n'); return #data end,
-        stdout_read_all = function() return test and '203.0.113.10' or 'paired' end,
+        stdout_read_all = function()
+            if speed then return speed_output end
+            return test and '203.0.113.10' or 'paired'
+        end,
         wait = function()
-            if test and during_test then during_test() end
+            if (test or speed) and during_test then during_test() end
             return true
         end
     }
@@ -121,4 +126,35 @@ status.server = '192.168.10.11'
 assert(rpc.test().ok)
 during_test = function() values.tailscale = '1' end
 assert(not rpc.test().ok)
-print('Router pairing, lease filtering, priorities, VPN settings and connection tests passed.')
+during_test = nil
+status.paths = {
+    {device = 'eth0', name = 'wan', online = true, priority = 'primary', reconnects = 0},
+    {device = 'usb0', name = 'tethering', online = true, priority = 'secondary', standby = true, reconnects = 0},
+    {device = 'eth1', online = false}, {device = 'eth2', online = true, priority = 'never'}
+}
+local function speed(device, direction, since)
+    return rpc.speed({profile = 'vps', since = since or 1, device = device, direction = direction})
+end
+local before = calls
+for _, dev in ipairs({'usb0', 'eth1', 'eth2', 'lo', 'eth0;ls', 'br-lan'}) do
+    assert(speed(dev, 'download').stop)
+end
+assert(speed('eth0', 'invalid').stop and speed('tunbond', 'upload', 2).stop)
+enabled = '0'
+assert(speed('eth0', 'download').stop and before == calls)
+enabled, speed_output = '1', '3456000\n'
+assert(speed('eth0', 'download').bytesPerSecond == 3456000)
+assert(speed_args == '/usr/bin/linkbond router-speed eth0 download')
+assert(speed('tunbond', 'upload').ok and speed_args == '/usr/bin/linkbond router-speed tunbond upload')
+speed_output = 'busy\n'
+assert(speed('eth0', 'upload').stop)
+speed_output = ''
+assert(not speed('tunbond', 'upload').ok)
+speed_output = '1234\n'
+during_test = function() status.paths[2].standby = false end
+assert(speed('tunbond', 'download').ok)
+during_test = function() status.paths[1].reconnects = 1 end
+assert(speed('eth0', 'download').stop)
+during_test = function() status.state = 'off' end
+assert(speed('tunbond', 'download').stop)
+print('Router pairing, lease filtering, priorities, VPN settings, connection and speed tests passed.')

@@ -8,6 +8,7 @@ const wireguard = 'Route GL.iNet WireGuard clients over LinkBond'
 const fresh = { enabled: false, client: '', mode: 'redundant', profile: 'vps', paired: false, status: { state: 'off' },
   tailscale: false, wireguard: false, vpnFallback: 'wan' }
 const off = { ...fresh, paired: true, status: { state: 'off', profile: 'vps', servers: { vps: 'My server' } } }
+const totals = { tx: 0, rx: 0, txRate: 0, rxRate: 0, drops: 0, reconnects: 0 }
 
 function dashboard(t, config = fresh) {
   const vm = {
@@ -18,10 +19,11 @@ function dashboard(t, config = fresh) {
     request(method, params) {
       if (method === 'get_config') return Promise.resolve(this.nextConfig || this.config)
       this.calls.push({ method, params })
-      return Promise.resolve(this.reply)
+      return Promise.resolve(Array.isArray(this.reply) ? this.reply.shift() : this.reply)
     },
     text() {
       this.actions = {}
+      this.buttons = {}
       this.switches = {}
       this.fields = {}
       this.tabs = {}
@@ -35,7 +37,10 @@ function dashboard(t, config = fresh) {
           this.fields[data.attrs.id] = data.attrs
           this.actions[data.attrs.id] = value => data.on.change({ target: { value } })
         }
-        if (tag === 'gl-button') this.actions[children] = data.on.click
+        if (tag === 'gl-button') {
+          this.buttons[children] = data
+          this.actions[children] = data.on.click
+        }
         const content = children === undefined ? data : children
         return Array.isArray(content) ? content.join(' ') : typeof content === 'string' ? content : ''
       })
@@ -280,8 +285,127 @@ test('polling changed VPN settings clears stale and pending connection tests', a
   assert.equal(vm.result, '')
 })
 
+const wan = { ...totals, name: 'wan', device: 'eth0', online: true, priority: 'primary' }
+const second = { ...wan, name: 'secondwan', device: 'eth1' }
+const measured = { ok: true, bytesPerSecond: 1500000 }
+
+function comparison(t, paths = [wan]) {
+  const status = { ...off.status, ...totals, paths, state: paths.length === 1 ? 'single' : 'redundant', mode: 'redundant',
+    since: 10, updated: 12, duplicates: 0, remoteDuplicates: 0 }
+  const vm = dashboard(t, { ...off, enabled: true, status })
+  vm.text()
+  vm.actions['Speed test']()
+  vm.text()
+  return vm
+}
+
+test('speed test compares active links in order, then LinkBond, only after Start', async t => {
+  const vm = comparison(t, [wan, second, { ...wan, device: 'eth2', standby: true },
+    { ...wan, device: 'eth3', online: false }, { ...wan, device: 'eth4', priority: 'never' }])
+  assert.match(vm.text(), /Test connection.*Speed test.*Each active link.*Start test.*directly, then LinkBond.*Cloudflare.*66.6 MB/)
+  assert.equal(vm.buttons['Speed test'].attrs['aria-expanded'], 'true')
+  assert.equal(vm.calls.length, 0)
+  vm.reply = measured
+  const pending = vm.actions['Start test']()
+  assert.match(vm.text(), /Stop.*1 of 6 · WAN download/)
+  assert.equal(vm.calls.length, 1)
+  assert.equal(vm.fields['linkbond-speed-device'].disabled, true)
+  assert.equal(vm.buttons['Test connection'].props.disabled, true)
+  await pending
+  const phases = device => ['download', 'upload'].map(direction => ({
+    method: 'speed', params: { device, direction, since: 10, profile: 'vps' }
+  }))
+  assert.deepEqual(vm.calls, [...phases('eth0'), ...phases('eth1'), ...phases('tunbond')])
+  assert.match(vm.text(), /Test complete.*WAN 12.0 Mbps.*Second WAN 12.0 Mbps.*LinkBond 12.0 Mbps/)
+  vm.actions['linkbond-speed-device']('eth1')
+  assert.match(vm.text(), /44.4 MB/)
+  assert.doesNotMatch(vm.text(), /12.0 Mbps/)
+  await vm.actions['Start test']()
+  assert.deepEqual(vm.calls.slice(6), [...phases('eth1'), ...phases('tunbond')])
+})
+
+test('Stop lets only the current measurement finish while polling continues', async t => {
+  const vm = comparison(t)
+  assert.equal(vm.fields['linkbond-speed-device'], undefined)
+  let finish
+  vm.reply = new Promise(resolve => { finish = resolve })
+  const pending = vm.actions['Start test']()
+  await vm.refresh()
+  assert.match(vm.text(), /1 of 4 · WAN download/)
+  vm.actions.Stop()
+  assert.match(vm.text(), /Stopping after this measurement/)
+  finish(measured)
+  await pending
+  assert.equal(vm.calls.length, 1)
+  assert.match(vm.text(), /Start test.*Test stopped.*WAN 12.0 Mbps/)
+  vm.actions['linkbond-mode']('bonded')
+  vm.text()
+  assert.equal(vm.buttons['Start test'].props.disabled, true)
+})
+
+test('speed comparison shows measurement errors and stops on a rejected session or RPC failure', async t => {
+  const vm = comparison(t)
+  vm.reply = [{ ok: false, message: 'Timed out.' }, measured, { ok: true, bytesPerSecond: 0 }, { ok: true, bytesPerSecond: 12500 }]
+  await vm.actions['Start test']()
+  assert.match(vm.text(), /WAN Timed out.*12.0 Mbps.*LinkBond Failed.*0.1 Mbps/)
+  vm.reply = [measured, { ok: false, stop: true, message: 'The connection changed.' }]
+  await vm.actions['Start test']()
+  assert.equal(vm.calls.length, 6)
+  assert.match(vm.text(), /The connection changed/)
+  assert.doesNotMatch(vm.text(), /12.0 Mbps/)
+  vm.reply = Promise.reject(new Error('timeout'))
+  await vm.actions['Start test']()
+  assert.match(vm.text(), /Could not finish/)
+  assert.equal(vm.buttons['Start test'].props.disabled, false)
+})
+
+test('a secondary link can help the tunnel under load without restarting the comparison', async t => {
+  const standby = { ...second, priority: 'secondary', standby: true }
+  const vm = comparison(t, [wan, standby])
+  const poll = active => {
+    const status = { ...vm.config.status, state: active ? 'redundant' : 'single', paths: [wan, { ...standby, standby: !active }] }
+    vm.nextConfig = { ...vm.config, status }
+    return vm.refresh()
+  }
+  await poll(false)
+  let finish
+  vm.reply = [measured, measured, new Promise(resolve => { finish = resolve }), measured]
+  const pending = vm.actions['Start test']()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.match(vm.text(), /3 of 4 · LinkBond download/)
+  await poll(true)
+  assert.match(vm.text(), /44.4 MB.*3 of 4/)
+  finish(measured)
+  await pending
+  await poll(false)
+  assert.match(vm.text(), /Test complete.*WAN 12.0 Mbps.*LinkBond 12.0 Mbps/)
+  assert.deepEqual(vm.calls.map(call => call.params.device), ['eth0', 'eth0', 'tunbond', 'tunbond'])
+})
+
+test('speed results survive updated metrics and ISP names but expire on path changes and reconnects', async t => {
+  const vm = comparison(t)
+  const poll = path => {
+    vm.nextConfig = { ...vm.config, status: { ...vm.config.status, paths: [path] } }
+    return vm.refresh()
+  }
+  vm.reply = measured
+  await vm.actions['Start test']()
+  await poll({ ...wan, rxRate: 1500, isp: 'Example Fiber' })
+  assert.match(vm.text(), /Test complete.*WAN Example Fiber 12.0 Mbps/)
+  await poll({ ...wan, reconnects: 1 })
+  assert.doesNotMatch(vm.text(), /Test complete|12.0 Mbps/)
+  let finish
+  vm.reply = new Promise(resolve => { finish = resolve })
+  const pending = vm.actions['Start test']()
+  await poll({ ...wan, reconnects: 1, device: 'eth1' })
+  finish(measured)
+  await pending
+  assert.equal(vm.calls.length, 5)
+  assert.doesNotMatch(vm.text(), /12.0 Mbps/)
+  assert.match(vm.text(), /The connection changed/)
+})
+
 test('single link status distinguishes standby, Never and path errors', t => {
-  const totals = { tx: 0, rx: 0, txRate: 0, rxRate: 0, drops: 0, reconnects: 0 }
   const error = 'Upgrade the LinkBond server to 1.5 or later for Secondary and Backup.'
   const paths = [
     { ...totals, name: 'wan', online: true, priority: 'primary', isp: 'Example Fiber', rtt: 31.2, jitter: 1, mos: 4.3 },
