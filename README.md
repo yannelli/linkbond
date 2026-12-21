@@ -27,7 +27,7 @@ See the [150/50 Mbps lab tests](PERFORMANCE.md#uneven-links-in-112) for a compar
 
 ## How do I set it up?
 
-On a Mac or Linux computer, [download `linkbond-1.12.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.12.0/linkbond-1.12.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
+On a Mac or Linux computer, [download `linkbond-1.12.1.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.12.1/linkbond-1.12.1.tar.gz) and extract it. Open a terminal in the extracted folder and run:
 
 ```sh
 sh setup.sh

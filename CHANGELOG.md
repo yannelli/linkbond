@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.12.1
+
+- Use CUBIC, or Reno where the kernel lacks CUBIC, on every tunnel connection. On a server whose system default is BBR, downloads through the tunnel could fall to a fraction of the link speed. See the [comparison](PERFORMANCE.md#bbr-servers-in-1121).
+- Upgrade the server for downloads and the router or Linux client for uploads. A server alone fixes downloads for existing clients.
+
 ## 1.12.0
 
 - Start sharing large transfers sooner when the faster link has room for more data in flight. See the [150/50 Mbps tests](PERFORMANCE.md#uneven-links-in-112).

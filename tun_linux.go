@@ -54,6 +54,16 @@ func openTunnel(server bool) (*os.File, error) {
 	return f, nil
 }
 
+// The scheduler meters each path by the delivery rate it measures. BBR
+// paces to the rate it measures in turn, so the two hold each other at a
+// fraction of the link. CUBIC grows until the scheduler's limit applies.
+// Reno does too, and every kernel has it.
+func setCongestion(fd uintptr) {
+	if syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, syscall.TCP_CONGESTION, "cubic") != nil {
+		syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, syscall.TCP_CONGESTION, "reno")
+	}
+}
+
 func dialWAN(ctx context.Context, wan uplink, address string, multipath bool) (net.Conn, error) {
 	source, _ := netip.ParseAddr(wan.Source)
 	d := net.Dialer{Timeout: 6 * time.Second, LocalAddr: &net.TCPAddr{IP: source.AsSlice()}}
@@ -61,6 +71,7 @@ func dialWAN(ctx context.Context, wan uplink, address string, multipath bool) (n
 		var sockErr error
 		if err := raw.Control(func(fd uintptr) {
 			sockErr = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, wan.Device)
+			setCongestion(fd)
 		}); err != nil {
 			return err
 		}

@@ -13,7 +13,7 @@ import (
 	"syscall"
 )
 
-const version = "1.12.0"
+const version = "1.12.1"
 
 func serve(ctx context.Context) error {
 	dir := os.Getenv("CREDENTIALS_DIRECTORY")
@@ -50,6 +50,9 @@ func serve(ctx context.Context) error {
 		raw, err := listener.Accept()
 		if err != nil {
 			return err
+		}
+		if sc, err := raw.(*net.TCPConn).SyscallConn(); err == nil {
+			sc.Control(setCongestion)
 		}
 		select {
 		case slots <- struct{}{}:

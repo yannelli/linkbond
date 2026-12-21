@@ -1,5 +1,20 @@
 # LinkBond performance checks
 
+## BBR servers in 1.12.1
+
+When a server used BBR as its system default, its tunnel connections carried a fraction of the link speed and the second link carried little or nothing. The likely cause is that LinkBond limits the data in flight on each path from the delivery rate it measures, and BBR paces a connection from the delivery rate it measures in turn, so each estimate keeps the other low. Since 1.12.1 each end sets CUBIC on its own tunnel connections and leaves the system default alone. It uses Reno if the kernel cannot provide CUBIC. `sysctl net.ipv4.tcp_congestion_control` shows a host's default.
+
+We used the lab from [1.12](#test-conditions) with BBR as the default on both hosts, the 1.12.0 and 1.12.1 ARM64 builds, and four iperf3 streams for six seconds per direction. The inner connections also used BBR. Rates are median Mbps and the loaded p95 is from tunnel pings every 100 ms.
+
+| Links | Direction | 1.12.0 | 1.12.1 server, 1.12.0 client | 1.12.1 | Loaded p95 ms, 1.12.0 → 1.12.1 | Trials |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 150/50, 40/70 ms | Down | 93.14 | 153.61 | 156.92 | 430 → 129 | 3 |
+| | Up | 26.86 | 24.85 | 29.33 | 151 → 124 | 3 |
+| 150/50, 100/130 ms | Down | 49.72 | 125.91 | 129.06 | 478 → 252 | 2 |
+| | Up | 22.61 | 21.82 | 31.85 | 472 → 304 | 2 |
+
+In a separate test only the tunnel connections used BBR and the inner connections used CUBIC. Two downloads per setting measured 33 and 55 Mbps at 40/70 ms and 7 and 10 Mbps at 100/130 ms. Two more downloads per setting with Reno on the tunnel connections measured 153 and 162 Mbps at 40/70 ms and 135 and 139 Mbps at 100/130 ms, on a later build. With CUBIC as the host default, 1.12.1 behaves like 1.12.0.
+
 ## Uneven links in 1.12
 
 A 150 Mbps connection paired with a 50 Mbps connection can behave very differently in the two modes. In Redundant, 1.11 kept waiting for the slower link’s copy queue as long as its probes came back. In 1.12, once any link has accepted a packet, the others get one short wait when their queues fill. They keep taking copies whenever there is space. The tradeoff is fewer duplicate packets during a bulk transfer.
