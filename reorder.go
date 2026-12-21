@@ -26,6 +26,7 @@ type reorderQueue struct {
 	done  int // Slots written ahead of the tunnel sequence.
 	timer *time.Timer
 	flows [orderedFlows]orderedFlow
+	out   tunWriter
 }
 
 // One inner TCP connection in one direction, or a low-rate flow of another
@@ -129,8 +130,8 @@ func (q *reorderQueue) flow(hash uint32) *orderedFlow {
 	return f
 }
 
-func (b *bond) writePacket(packet []byte) error {
-	if _, err := b.tun.Write(packet); err != nil {
+func (b *bond) writePacket(packet []byte, owner *packetFrame) error {
+	if err := b.reorder.out.add(packet, owner); err != nil {
 		return err
 	}
 	b.rx.Add(uint64(len(packet)))
@@ -138,8 +139,8 @@ func (b *bond) writePacket(packet []byte) error {
 }
 
 // Write a packet and whatever it unblocks in its own connection.
-func (b *bond) pass(packet []byte, s segment) error {
-	if err := b.writePacket(packet); err != nil {
+func (b *bond) pass(packet []byte, owner *packetFrame, s segment) error {
+	if err := b.writePacket(packet, owner); err != nil {
 		return err
 	}
 	if !s.tcp {
@@ -160,7 +161,7 @@ func (b *bond) pass(packet []byte, s segment) error {
 			if int32(frame.seq-f.expect) > 0 {
 				break
 			}
-			if err := b.writePacket(frame.buf[:frame.n]); err != nil {
+			if err := b.writePacket(frame.buf[:frame.n], frame); err != nil {
 				return err
 			}
 			frame.done = true
@@ -194,7 +195,7 @@ func (b *bond) output(seq uint64, packet []byte, striped bool) error {
 	}
 	s := inspect(packet)
 	if !striped || seq <= q.next {
-		if err := b.pass(packet, s); err != nil {
+		if err := b.pass(packet, nil, s); err != nil {
 			return err
 		}
 		if seq >= q.next {
@@ -228,7 +229,7 @@ func (b *bond) output(seq uint64, packet []byte, striped bool) error {
 		mark.done = true
 		q.ring[seq%reorderLimit] = mark
 		q.done++
-		return b.pass(packet, s)
+		return b.pass(packet, nil, s)
 	}
 	frame := getFrame(len(packet))
 	copy(frame.buf[:], packet)
@@ -258,6 +259,11 @@ func (b *bond) expire() {
 	if q.timer == nil {
 		return
 	}
+	defer func() {
+		if err := q.out.flush(); err != nil {
+			log.Print(err)
+		}
+	}()
 	for q.held > 0 {
 		first := q.first()
 		if wait := time.Until(q.ring[first%reorderLimit].at.Add(time.Duration(b.gapWait.Load()))); wait > 0 {
@@ -299,7 +305,7 @@ func (b *bond) skipTo(seq uint64) error {
 			} else {
 				q.held--
 				frame.done = true
-				if err := b.pass(frame.buf[:frame.n], inspect(frame.buf[:frame.n])); err != nil {
+				if err := b.pass(frame.buf[:frame.n], frame, inspect(frame.buf[:frame.n])); err != nil {
 					frame.release()
 					return err
 				}

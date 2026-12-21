@@ -27,7 +27,7 @@ See the [lab tests](PERFORMANCE.md#queues-ordering-and-failover-in-113) for spee
 
 ## How do I set it up?
 
-On a Mac or Linux computer, [download `linkbond-1.13.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.13.0/linkbond-1.13.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
+On a Mac or Linux computer, [download `linkbond-1.14.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.14.0/linkbond-1.14.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
 
 ```sh
 sh setup.sh

@@ -13,7 +13,7 @@ import (
 	"syscall"
 )
 
-const version = "1.13.0"
+const version = "1.14.0"
 
 func serve(ctx context.Context) error {
 	dir := os.Getenv("CREDENTIALS_DIRECTORY")

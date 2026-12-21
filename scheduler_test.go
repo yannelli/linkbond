@@ -217,7 +217,7 @@ func TestStripedOrderAndLoss(t *testing.T) {
 	b.attach(1, [16]byte{1}, l)
 	send := func(seq uint64, packet []byte) {
 		t.Helper()
-		if err := b.deliver(1, l, seq, packet, true); err != nil {
+		if err := deliverOne(b, 1, l, seq, packet, true); err != nil {
 			t.Fatal(err)
 		}
 	}

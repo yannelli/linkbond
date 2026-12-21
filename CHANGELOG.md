@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.14.0
+
+- Write consecutive packets of one TCP connection to the tunnel device together when the kernel supports it. In the lab, downloads at 150 Mbps and faster used about a tenth less CPU per GB. See the [measurements](PERFORMANCE.md#cpu-and-random-loss-in-114).
+- A reconnecting link sends its first heartbeat with its hello and carries traffic one round trip sooner.
+- Document how random loss limits the tunnel today, with [measurements](PERFORMANCE.md#random-loss).
+- Upgrade both ends. Each end combines the writes for the traffic it receives. Older peers keep working.
+
 ## 1.13.0
 
 - Keep other traffic fast during a transfer. Packets now wait in LinkBond in a fair queue with CoDel, and the receiver puts each connection in order on its own. A download or one late packet no longer delays calls, browsing and other connections. See the [measurements](PERFORMANCE.md#queues-ordering-and-failover-in-113).

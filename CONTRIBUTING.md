@@ -2,7 +2,7 @@
 
 Run `sh check.sh` on Linux or macOS with Go 1.24 or newer, Python 3.10+, Node.js 20+ and Lua 5.1+ with `luac`. Use a host supported by the Go race detector. Go uses the standard library. The GL.iNet admin panel provides Vue 2, UCI and the authenticated RPC environment.
 
-The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.13.0 && shasum -a 256 -c SHA256SUMS)`.
+The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.14.0 && shasum -a 256 -c SHA256SUMS)`.
 
 ## Source layout
 
@@ -19,7 +19,7 @@ The script checks formatting, vets the host and Linux builds, runs race tests, r
 
 ## Go build profile
 
-Go automatically uses `default.pgo` for profile-guided optimization. Check the `-pgo` entry in `go version -m dist/linkbond-1.13.0/linkbond-linux-arm64`. To build a comparison binary, pass `-pgo=off` to `go build` with the same architecture and build flags.
+Go automatically uses `default.pgo` for profile-guided optimization. Check the `-pgo` entry in `go version -m dist/linkbond-1.14.0/linkbond-linux-arm64`. To build a comparison binary, pass `-pgo=off` to `go build` with the same architecture and build flags.
 
 The 1.7 profile combines client and server CPU samples from a Go 1.27.3 build of 1.6 on Debian 13 ARM64. To refresh it, instrument a disposable copy with `runtime/pprof` at startup and stop profiling on clean exit. Build with `-trimpath -pgo=off`. Run both ends with TUN, TLS and MPTCP over two 180 Mbps virtual WANs with 4 ms delay each way. Run two parallel TCP streams for 16 seconds in each direction in Bonded and five seconds each in Redundant. Merge the profiles with `go tool pprof -proto client.pprof server.pprof > default.pgo`. Inspect the profile for private paths and labels before adding it. Compare release binaries without instrumentation using the [performance checks](PERFORMANCE.md).
 
@@ -32,6 +32,12 @@ The 1.7 profile combines client and server CPU samples from a Go 1.27.3 build of
 5. Check [router VPN clients](docs/operations.md#router-vpn-clients) separately and together. Verify the peer sees the server’s exit, unrelated sockets stay on their normal routes, a lost WAN leaves the VPN online, and both fallback settings work when the server stops. Check native rules and WireGuard settings after disconnecting.
 6. Check [Auto SOCKS](docs/operations.md#auto-socks) on two virtual WANs. Verify the tunnel, ISP request and individual speed test reach the proxy. Refuse connections, check for direct packets and restore the proxy. Change gateways and check LAN scope and DNS with the app’s TCP redirect active.
 7. Publish only the artifacts named in the release checksum file, plus `SHA256SUMS`. Never include private configuration, real network screenshots, keys or live codes.
+
+## Transport checks in 1.14.0
+
+The [1.14 CPU table](PERFORMANCE.md#combined-writes-to-the-tunnel-device) also records whole-VM CPU, the busy time in `/proc/stat` per GB delivered, because combined writes move segmentation into the kernel. To check combined writes end to end, write them through a real TUN device into a network namespace with TSO and GSO off on the egress veth (`ethtool -K`), receive the TCP stream behind it and compare SHA-256 hashes in both directions. Reads must report `gso_type` 0, since LinkBond enables no TUN offloads. A combined write with `gso_size` 0 must fail with `EINVAL`.
+
+We upgraded the two x86-64 servers from 1.13.0 with the backup, executable, certificate and listener checks from earlier releases. On each host, a second instance of the installed executable showed `vnet_hdr on` for its tunnel device, logged no rejected combined write, and answered echo requests over two TLS connections in both modes. The Slate 7 was offline, so the Linux 5.4 router kernel did not run combined writes.
 
 ## Transport checks in 1.13.0
 

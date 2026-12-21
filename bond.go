@@ -139,6 +139,7 @@ func newBond(tun io.ReadWriter, server bool) *bond {
 	b.front.ready = make(chan struct{}, 1)
 	b.target.Store(int64(codelTarget))
 	b.interval.Store(int64(codelInterval))
+	b.reorder.out.setup(tun)
 	return b
 }
 
@@ -219,7 +220,7 @@ func (b *bond) sendPackets() error {
 	for err == nil {
 		frame := getFrame(0)
 		var n int
-		n, err = b.tun.Read(frame.buf[header:])
+		n, err = b.readPacket(frame)
 		// An address the peer rejects would leave a hole in its reorder queue.
 		if err != nil || n > mtu || !validPacket(frame.buf[header:header+n], !b.server) {
 			frame.release()
@@ -382,7 +383,8 @@ func validPacket(packet []byte, server bool) bool {
 	return src == routerAddr && (dst == vpsAddr || (dst.IsGlobalUnicast() && !dst.IsPrivate() && !cgnat.Contains(dst)))
 }
 
-func (b *bond) deliver(id uint32, l *lane, seq uint64, packet []byte, striped bool) error {
+// Account for a data frame and queue its packet for delivery.
+func (b *bond) receive(id uint32, l *lane, seq uint64, packet []byte, striped bool, in *inbound) error {
 	valid := validPacket(packet, b.server)
 	if valid {
 		l.stats.rx.Add(uint64(len(packet)))
@@ -414,10 +416,31 @@ func (b *bond) deliver(id uint32, l *lane, seq uint64, packet []byte, striped bo
 		b.duplicates.Add(1)
 		return nil
 	}
+	b.mu.Unlock()
+	in.add(seq, packet, striped)
+	return nil
+}
+
+// Write a path's queued packets. A new peer session resets the reorder
+// queue only after closing every path, so a path still attached delivers
+// into the session that accepted its packets.
+func (b *bond) deliver(id uint32, l *lane, in *inbound) error {
+	defer in.clear()
+	b.mu.Lock()
+	if b.lanes[id] != l {
+		b.mu.Unlock()
+		return net.ErrClosed
+	}
 	b.reorder.Lock()
 	b.mu.Unlock()
 	defer b.reorder.Unlock()
-	return b.output(seq, packet, striped)
+	var err error
+	for _, p := range in.packets {
+		if err = b.output(p.seq, p.packet, p.striped); err != nil {
+			break
+		}
+	}
+	return errors.Join(err, b.reorder.out.flush())
 }
 
 func (l *lane) notifyReceipt() {
@@ -466,39 +489,13 @@ func (b *bond) writer(ctx context.Context, l *lane, started time.Time) error {
 	}
 	var lastReceipt uint64
 	var batch [recordSize]byte
-	probe := func() error {
-		var ping [header + pingSize + 1]byte
-		b.mu.Lock()
-		tier, generation := l.stats.tier, b.requested
-		l.probed(time.Now())
-		b.watchProgress()
-		b.mu.Unlock()
-		n := pingSize
-		if !l.legacy {
-			ping[header+pingSize] = byte(tier)
-			n++
-		} else if tier != primary {
-			return errPriorityServer
-		}
-		order.PutUint16(ping[:2], pingFrame|uint16(n))
-		order.PutUint64(ping[2:], uint64(time.Since(started)))
-		order.PutUint64(ping[header:], generation)
-		order.PutUint64(ping[header+8:], l.received.Load())
-		order.PutUint64(ping[header+16:], uint64(l.stats.rtt.Load()))
-		return l.write(ping[:header+n])
-	}
-	if !b.server {
-		if err := probe(); err != nil {
-			return err
-		}
-	}
 	for {
 		var frame *packetFrame
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case now := <-tick.C:
-			if err := probe(); err != nil {
+			if err := b.probe(l, started); err != nil {
 				return err
 			}
 			// Slow down in steps the peer's liveness window can follow.
@@ -528,6 +525,30 @@ func (b *bond) writer(ctx context.Context, l *lane, started time.Time) error {
 			return err
 		}
 	}
+}
+
+// The client's heartbeat. It carries the requested mode, the bytes received
+// on this path and the path's round trip time.
+func (b *bond) probe(l *lane, started time.Time) error {
+	var ping [header + pingSize + 1]byte
+	b.mu.Lock()
+	tier, generation := l.stats.tier, b.requested
+	l.probed(time.Now())
+	b.watchProgress()
+	b.mu.Unlock()
+	n := pingSize
+	if !l.legacy {
+		ping[header+pingSize] = byte(tier)
+		n++
+	} else if tier != primary {
+		return errPriorityServer
+	}
+	order.PutUint16(ping[:2], pingFrame|uint16(n))
+	order.PutUint64(ping[2:], uint64(time.Since(started)))
+	order.PutUint64(ping[header:], generation)
+	order.PutUint64(ping[header+8:], l.received.Load())
+	order.PutUint64(ping[header+16:], uint64(l.stats.rtt.Load()))
+	return l.write(ping[:header+n])
 }
 
 // Combine a due receipt and queued data without waiting for another frame.
@@ -578,7 +599,14 @@ func (b *bond) readFrames(id uint32, l *lane, started time.Time) error {
 	if b.server {
 		mptcp, _ = l.conn.NetConn().(*net.TCPConn).MultipathTCP()
 	}
+	in := new(inbound)
+	var alive time.Time // The liveness deadline this loop set last.
 	for {
+		if len(in.packets) > 0 && !in.more(reader) && (alive.IsZero() || !l.drain(reader, in, alive)) {
+			if err := b.deliver(id, l, in); err != nil {
+				return err
+			}
+		}
 		if _, err := io.ReadFull(reader, buf[:header]); err != nil {
 			return err
 		}
@@ -589,6 +617,10 @@ func (b *bond) readFrames(id uint32, l *lane, started time.Time) error {
 			return errors.New("frame too large")
 		}
 		payload := buf[header : header+n]
+		data := (kind == 0 || kind == dataStriped) && n >= 20
+		if data {
+			payload = in.room(n)
+		}
 		if _, err := io.ReadFull(reader, payload); err != nil {
 			return err
 		}
@@ -668,8 +700,8 @@ func (b *bond) readFrames(id uint32, l *lane, started time.Time) error {
 					break
 				}
 			}
-		case (kind == 0 || kind == dataStriped) && n >= 20:
-			if err := b.deliver(id, l, seq, payload, kind == dataStriped); err != nil {
+		case data:
+			if err := b.receive(id, l, seq, payload, kind == dataStriped, in); err != nil {
 				return err
 			}
 			continue
@@ -677,7 +709,8 @@ func (b *bond) readFrames(id uint32, l *lane, started time.Time) error {
 			return errors.New("invalid frame")
 		}
 		// Only a returning heartbeat proves two-way liveness on an asymmetric path.
-		l.conn.SetReadDeadline(time.Now().Add(6 * time.Second))
+		alive = time.Now().Add(6 * time.Second)
+		l.conn.SetReadDeadline(alive)
 	}
 }
 
@@ -704,6 +737,11 @@ func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *he
 	}
 	var hello [20]byte
 	var peer [16]byte
+	l := &lane{conn: conn, legacy: legacy, stats: stats, queue: make(chan *packetFrame, 512), receipt: make(chan struct{}, 1)}
+	if sc, ok := conn.NetConn().(syscall.Conn); ok {
+		l.sys, _ = sc.SyscallConn()
+	}
+	started := time.Now()
 	if b.server {
 		if _, err := io.ReadFull(conn, hello[:]); err != nil {
 			return err
@@ -722,6 +760,12 @@ func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *he
 		if _, err := conn.Write(hello[:]); err != nil {
 			return err
 		}
+		// Every server reads the hello and then its frames, so the first
+		// heartbeat need not wait for the reply. That saves a round trip
+		// before the path carries traffic.
+		if err := b.probe(l, started); err != nil {
+			return err
+		}
 		if _, err := io.ReadFull(conn, peer[:]); err != nil {
 			return err
 		}
@@ -729,15 +773,10 @@ func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *he
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	l := &lane{conn: conn, legacy: legacy, stats: stats, queue: make(chan *packetFrame, 512), receipt: make(chan struct{}, 1)}
-	if sc, ok := conn.NetConn().(syscall.Conn); ok {
-		l.sys, _ = sc.SyscallConn()
-	}
 	b.attach(id, peer, l)
 	defer b.detach(id, l)
 	session, cancel := context.WithCancel(ctx)
 	defer cancel()
-	started := time.Now()
 	done := make(chan error, 1)
 	go func() {
 		done <- b.writer(session, l, started)

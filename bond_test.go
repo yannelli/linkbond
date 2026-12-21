@@ -35,6 +35,15 @@ func (t testTun) Read(buf []byte) (int, error) {
 }
 func (t testTun) Write(buf []byte) (int, error) { t.out <- bytes.Clone(buf); return len(buf), nil }
 
+// Deliver one packet as a path does at the end of a burst.
+func deliverOne(b *bond, id uint32, l *lane, seq uint64, packet []byte, striped bool) error {
+	in := new(inbound)
+	if err := b.receive(id, l, seq, packet, striped, in); err != nil {
+		return err
+	}
+	return b.deliver(id, l, in)
+}
+
 func makeEnd(t *testing.T, server bool) (*bond, testTun) {
 	dev := testTun{make(chan []byte, 4), make(chan []byte, 8)}
 	b := newBond(dev, server)
@@ -318,7 +327,7 @@ func TestCombinedReceipt(t *testing.T) {
 		t.Fatalf("expected a receipt and data together, got %d bytes, %v", n, err)
 	}
 	packet := []byte{0x45, 0, 0, 20, 0, 1, 0, 0, 64, 17, 0, 0, 172, 31, 254, 250, 1, 1, 1, 1}
-	if err := b.deliver(1, l, 1, packet, true); err != nil {
+	if err := deliverOne(b, 1, l, 1, packet, true); err != nil {
 		t.Fatal(err)
 	}
 	n, err = client.Read(buf[:])
@@ -353,5 +362,29 @@ func TestRejectUnpairedClient(t *testing.T) {
 	}()
 	if err := tls.Server(b, server).HandshakeContext(ctx); err == nil || ctx.Err() != nil {
 		t.Fatalf("expected authentication failure, got %v", err)
+	}
+}
+
+func TestFirstProbeTravelsWithHello(t *testing.T) {
+	cc, sc := pair(t)
+	a, z := net.Pipe()
+	defer a.Close()
+	defer z.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	client, _ := makeEnd(t, false)
+	stats := &health{}
+	go client.runLane(ctx, tls.Client(a, cc), 9, stats)
+	server := tls.Server(z, sc)
+	server.SetDeadline(time.Now().Add(2 * time.Second))
+	var hello [20]byte
+	var frame [header + pingSize + 1]byte
+	// A server that wanted the heartbeat before answering would deadlock an
+	// older client. This client must not need the reply first.
+	if _, err := io.ReadFull(server, hello[:]); err != nil || order.Uint32(hello[16:]) != 9 {
+		t.Fatal("missing hello", err)
+	}
+	if _, err := io.ReadFull(server, frame[:]); err != nil || order.Uint16(frame[:]) != pingFrame|(pingSize+1) {
+		t.Fatal("the first heartbeat waited for the server's reply", err)
 	}
 }

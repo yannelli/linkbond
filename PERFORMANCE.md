@@ -1,5 +1,50 @@
 # LinkBond performance checks
 
+## CPU and random loss in 1.14
+
+### Combined writes to the tunnel device
+
+The receiving end of the tunnel used to write each packet to the tunnel device with its own system call, the largest single cost in the CPU profile. Since 1.14 it opens the device with virtio-net headers and hands consecutive segments of one TCP connection to the kernel as one packet, as a network card's receive offload would. The kernel splits them again only where an interface needs it. Segments of one connection keep their order. A write covers the frames that one path had already received, so nothing waits for later packets. LinkBond checks at startup that the kernel accepts combined writes and otherwise writes each packet on its own.
+
+We used the lab from [1.12](#test-conditions) with the 1.13.0 ARM64 build and a build that adds only the combined writes, in alternating order, three runs of six seconds with four iperf3 streams each. The whole-VM column counts all busy CPU time in the VM, including iperf3, netem and kernel work outside the two LinkBond processes, per GB delivered. Rates are median Mbps, shown as 1.13.0 → 1.14.
+
+| Links and mode | Direction | Mbps | CPU s/GB, LinkBond | CPU s/GB, whole VM |
+| --- | --- | ---: | ---: | ---: |
+| 150/50, 40/70 ms, Bonded | Down | 159.5 → 161.6 | 11.06 → 9.49 | 23.6 → 20.3 |
+|  | Up | 29.4 → 29.4 | 36.80 → 32.96 | 82.2 → 79.9 |
+| 150/50, 100/130 ms, Bonded | Down | 124.1 → 136.8 | 12.04 → 11.07 | 25.7 → 22.1 |
+| 150/50, 40/70 ms, Redundant | Down | 129.1 → 129.1 | 11.03 → 9.60 | 26.6 → 22.3 |
+| 500/300, 20/40 ms, Bonded | Down | 504.9 → 591.6 | 7.84 → 7.42 | 11.9 → 11.2 |
+|  | Up | 127.2 → 128.4 | 14.08 → 15.44 | 27.9 → 30.1 |
+| 1000/1000, 4 ms, Bonded | Down | 1758.7 → 1758.9 | 7.35 → 6.69 | 9.0 → 7.9 |
+|  | Up | 1757.8 → 1754.7 | 7.42 → 6.44 | 9.0 → 7.9 |
+| 120/120, 8 ms, Bonded | Down | 211.6 → 211.4 | 10.71 → 11.10 | 17.7 → 18.7 |
+|  | Up | 212.0 → 207.1 | 11.46 → 12.77 | 18.9 → 21.0 |
+| 22/4, Bonded | Down | 17.6 → 21.3 | 39.42 → 38.46 | 112.5 → 116.9 |
+|  | Up | 34.5 → 34.7 | 22.02 → 23.45 | 75.1 → 71.2 |
+
+The same build varied by up to a third between rounds, for example 9.7 to 13.4 s/GB on the 120/120 download, so treat differences under about 10% as noise. Downloads at 150 Mbps and faster, where the receiver writes the most packets, used about a tenth less CPU per GB in both columns. The 22/4 pair showed no saving, and uploads on the 120/120 and 500/300 pairs used up to 11% more, inside the same noise. We did not measure the Slate 7, whose cores make each system call relatively more expensive.
+
+The 1.14.0 release build, three runs against 1.13.0, measured 163.6 Mbps at 9.4 s/GB against 162.5 Mbps at 10.2 s/GB on the 150/50 download, and 129.3 Mbps at 9.3 s/GB against 127.0 Mbps at 10.4 s/GB in Redundant. Through the 4-second brownout, four runs each gave medians of 71.9 and 67.3 Mbps.
+
+### Random loss
+
+TCP treats every lost packet as congestion and cuts its sending rate. Each tunnel path is one TCP connection, so random loss on a WAN limits that path far more than it limits several connections sent directly. With the same random loss in both directions on both links of the 150/50 pair at 40/70 ms, one run each of four iperf3 downloads with 1.14 measured:
+
+| Loss on each link | WAN 1 alone, direct | WAN 2 alone, direct | Bonded | Redundant |
+| --- | ---: | ---: | ---: | ---: |
+| 0.2% | 43.8 | 43.3 | 94.5 | 23.9 |
+| 0.5% | 36.0 | 29.1 | 9.6 | 5.4 |
+| 1% | 18.5 | 16.6 | 7.0 | 3.3 |
+
+Above about 0.3% loss the tunnel is slower than one link used directly. Satellite links in motion and cellular links often lose that much. A data path over UDP that resends lost packets without cutting its rate is in development.
+
+### Measured and not shipped
+
+- Letting a Secondary link carry traffic while a stalled Primary rests. Seven downloads each through a brownout measured 67.7 Mbps with 1.13.0 and 67.2 with the change. It halved late pings during a cut but lost 14% through repeated one-second cuts and put more traffic on the Secondary link.
+- Two TCP connections per WAN. A clean download fell from 159 to 134 Mbps with more delay and CPU. With 1% loss it rose from 4.4 to 8.2 Mbps.
+- CoDel on each WAN's own queue in Redundant mode, using each connection's rise in round trip time over its recent minimum as the queue delay. On clean links the loaded ping p50 fell from 176 to 55 ms at the same speed, but with 0.05% loss the download fell from 129 to 55 Mbps. A short queue exposes every TCP rate cut.
+
 ## Queues, ordering and failover in 1.13
 
 Three things held 1.12 back in the lab. Packets waited in the kernel’s tunnel queue, which drops in bursts and puts a ping behind a download. The receiver kept one order for all connections, so every connection waited for one late packet. And outside Bonded mode, only a heartbeat that stayed silent for two seconds showed that a link had failed.
