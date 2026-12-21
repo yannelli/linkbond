@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"crypto/tls"
+	"net"
 	"testing"
 	"time"
 )
@@ -17,7 +20,7 @@ func TestAdaptiveDelivery(t *testing.T) {
 	}
 	for i := 0; i < 100; i++ {
 		b.mu.Lock()
-		b.stripe(getFrame(1000))
+		b.stripe(getFrame(1000), true)
 		b.mu.Unlock()
 		select {
 		case frame := <-fast.queue:
@@ -64,8 +67,8 @@ func TestPathDelayAtMeasuredRate(t *testing.T) {
 	if b.choosePath(now) != slow {
 		t.Fatal("idle path did not take backlog")
 	}
-	b.rate.observe(now, 0)
-	b.rate.observe(now.Add(40*time.Millisecond), 400000)
+	b.rate.observe(now, 0, true)
+	b.rate.observe(now.Add(40*time.Millisecond), 400000, true)
 	if b.choosePath(now) != fast {
 		t.Fatal("ignored faster delivery during path delay")
 	}
@@ -194,28 +197,128 @@ func TestPathCreditsAndRecovery(t *testing.T) {
 	}
 }
 
+// An inner TCP segment with one byte of payload.
+func innerSegment(port byte, seq uint32, flags byte) []byte {
+	payload := 0
+	if flags&0x18 == 0x18 {
+		payload = 1
+	}
+	p := make([]byte, 40+payload)
+	copy(p, []byte{0x45, 0, 0, byte(len(p)), 0, 0, 0, 0, 64, 6, 0, 0, 172, 31, 254, 250, 1, 1, 1, 1})
+	p[21], p[23] = port, 80
+	order.PutUint32(p[24:], seq)
+	p[32], p[33] = 5<<4, flags
+	return p
+}
+
 func TestStripedOrderAndLoss(t *testing.T) {
 	b, dev := makeEnd(t, true)
 	l := &lane{stats: &health{}}
 	b.attach(1, [16]byte{1}, l)
-	send := func(seq byte) {
-		packet := []byte{0x45, 0, 0, 20, 0, seq, 0, 0, 64, 17, 0, 0, 172, 31, 254, 250, 1, 1, 1, 1}
-		if err := b.deliver(1, l, uint64(seq), packet, true); err != nil {
+	send := func(seq uint64, packet []byte) {
+		t.Helper()
+		if err := b.deliver(1, l, seq, packet, true); err != nil {
 			t.Fatal(err)
 		}
 	}
-	send(2)
-	send(1)
-	send(2)
-	send(4)
-	for _, want := range []byte{1, 2, 4} {
-		select {
-		case p := <-dev.out:
-			if p[5] != want {
-				t.Fatalf("got %d, want %d", p[5], want)
+	expect := func(reason string, want ...[]byte) {
+		t.Helper()
+		for _, packet := range want {
+			select {
+			case got := <-dev.out:
+				if !bytes.Equal(got, packet) {
+					t.Fatalf("%s: got %v, want %v", reason, got[20:], packet[20:])
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("%s: unbounded wait", reason)
 			}
-		case <-time.After(time.Second):
-			t.Fatal("unbounded wait for a lost packet")
 		}
+		if len(dev.out) > 0 {
+			t.Fatalf("%s: wrote a packet early", reason)
+		}
+	}
+	const data, ack = 0x18, 0x10
+	one, two, four := innerSegment(1, 1, data), innerSegment(1, 2, data), innerSegment(1, 4, data)
+	send(2, two)
+	expect("a segment ahead of the tunnel sequence waits")
+	send(1, one)
+	send(2, two)
+	expect("the gap closed", one, two)
+	send(4, four)
+	expect("a lost packet delays its connection for a bounded time", four)
+
+	// Tunnel sequence 5 never arrives.
+	other, later := innerSegment(2, 1, data), innerSegment(2, 2, data)
+	send(6, other)
+	expect("a connection seen for the first time waits for the tunnel sequence")
+	expect("and is released when the wait ends", other)
+
+	// Tunnel sequence 7 is late. Connection 1 expects inner sequence 5 next.
+	send(8, innerSegment(1, 9, ack))
+	expect("an acknowledgment needs no order", innerSegment(1, 9, ack))
+	send(9, later)
+	expect("a connection in order does not wait for another connection's gap", later)
+	five, six := innerSegment(1, 5, data), innerSegment(1, 6, data)
+	send(10, six)
+	expect("a connection with a hole waits")
+	send(12, five)
+	expect("the hole closed before the tunnel sequence did", five, six)
+	send(7, innerSegment(3, 1, data))
+	send(11, innerSegment(3, 2, data))
+	send(13, innerSegment(3, 3, data))
+	expect("slots written early do not hold up the tunnel sequence",
+		innerSegment(3, 1, data), innerSegment(3, 2, data), innerSegment(3, 3, data))
+}
+
+func TestDeliveryEstimate(t *testing.T) {
+	var r deliveryRate
+	now := time.Now()
+	r.observe(now, 0, true)
+	step := func(bytes uint64, pressed bool) {
+		now = now.Add(40 * time.Millisecond)
+		r.observe(now, bytes, pressed)
+	}
+	step(400000, true)
+	step(40000, false)
+	if r.perMS != 10000 {
+		t.Fatal("a sample without full demand lowered the estimate")
+	}
+	step(200000, true)
+	lowered := r.perMS
+	if lowered >= 10000 {
+		t.Fatal("a slower path under full demand kept its old estimate")
+	}
+	step(600000, false)
+	if r.perMS != 15000 {
+		t.Fatal("a faster sample did not raise the estimate")
+	}
+	now = now.Add(6 * time.Second)
+	r.observe(now, 0, false)
+	step(40000, false)
+	if r.perMS >= 15000 {
+		t.Fatal("an estimate without full demand for five seconds never aged")
+	}
+}
+
+func TestReconnectKeepsEstimate(t *testing.T) {
+	b := newBond(nil, false)
+	peer := [16]byte{1}
+	a, z := net.Pipe()
+	defer a.Close()
+	defer z.Close()
+	first := &lane{conn: tls.Client(a, &tls.Config{}), stats: &health{}, queue: make(chan *packetFrame, 1)}
+	b.attach(7, peer, first)
+	first.rate.perMS, first.baseRTT = 9000, 40*time.Millisecond
+	b.detach(7, first)
+	again := &lane{conn: tls.Client(a, &tls.Config{}), stats: &health{}, queue: make(chan *packetFrame, 1)}
+	b.attach(7, peer, again)
+	if again.rate.perMS != 9000 || again.baseRTT != 40*time.Millisecond {
+		t.Fatal("a reconnected path forgot its rate")
+	}
+	b.detach(7, again)
+	other := &lane{conn: tls.Client(a, &tls.Config{}), stats: &health{}, queue: make(chan *packetFrame, 1)}
+	b.attach(7, [16]byte{2}, other)
+	if other.rate.perMS != 0 {
+		t.Fatal("carried an estimate into a new session")
 	}
 }

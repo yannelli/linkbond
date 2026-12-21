@@ -30,13 +30,20 @@ function dashboard(t, config = fresh) {
       this.tabs = {}
       this.panels = {}
       this.barWidths = []
+      this.ranges = {}
+      this.lines = []
+      this.rects = []
       return view.render.call(this, (tag, data, children) => {
         if (tag === 'style') return ''
         if (data?.style?.width) this.barWidths.push(data.style.width)
+        if (data?.attrs?.['aria-pressed']) this.ranges[children] = data
+        if (data?.attrs?.role === 'slider') this.slider = data
+        if (data?.class === 'lb-line') this.lines.push(data.attrs.d)
+        if (tag === 'rect') this.rects.push(data.attrs)
         if (data?.attrs?.role === 'tab') this.tabs[children] = data
         if (data?.attrs?.role === 'tabpanel') this.panels[data.attrs.id] = data.attrs
         if (tag === 'gl-switch') this.switches[data.attrs['aria-label']] = data
-        if (tag === 'input' && data.attrs.type === 'checkbox') {
+        if (tag === 'input' && ['checkbox', 'radio'].includes(data.attrs.type)) {
           this.checkboxes[data.attrs.id] = data
           this.actions[data.attrs.id] = checked => data.on.change({ target: { checked } })
         }
@@ -102,16 +109,16 @@ test('first pair waits for the server list, then enables Balanced for the select
   await vm.pair()
   assert.deepEqual(vm.calls, [{ method: 'pair', params: { code, label: 'My server' } }])
   assert.match(vm.text(), /Paired. Waiting/)
-  vm.config = { ...off, devices: [{ name: 'Laptop', ip: '192.0.2.20' }] }
+  vm.config = { ...off, devices: [{ name: 'Laptop', ip: '192.0.2.20', mac: '02:00:00:00:00:20' }] }
   await vm.refresh()
   assert.match(vm.text(), /Turn on LinkBond/)
-  vm.edit({ single: true })
+  vm.edit({ scoped: true })
   assert.match(vm.text(), /Laptop/)
   vm.config.devices = {}
-  assert.match(vm.text(), /Device IPv4 address/)
+  assert.match(vm.text(), /No devices have a DHCP lease.*Add an IPv4 address or network/)
   await vm.submit('toggle', true, vm.draft)
   assert.equal(vm.calls.length, 1)
-  vm.edit({ client: ' 192.0.2.20 ' })
+  vm.edit({ entry: ' 192.0.2.20 ' })
   vm.switches[tailscale].on.input(true)
   vm.text()
   vm.reply = { ok: true, tailscale: true }
@@ -156,7 +163,7 @@ test('settings tabs share a draft and return to General for a missing device', a
     assert.equal(visible[0]['aria-labelledby'], tab.id)
   }
   active('General')
-  vm.actions['linkbond-scope']('one')
+  vm.actions['linkbond-scope-selected'](true)
   vm.tabs.General.on.keydown({ key: 'ArrowLeft', preventDefault() {} })
   active('Router VPN clients')
   vm.tabs['Link priorities'].on.click()
@@ -166,9 +173,105 @@ test('settings tabs share a draft and return to General for a missing device', a
   active('Link priorities')
   await vm.actions.Apply()
   active('General')
-  assert.match(vm.text(), /Choose a device or enter its IPv4 address/)
+  assert.match(vm.text(), /Choose a device or add an IPv4 address or network/)
   assert.equal(vm.draft.priorityChanges.wan, 'backup')
   assert.equal(vm.calls.length, 0)
+})
+
+const leases = [
+  { name: 'Laptop', ip: '192.0.2.20', mac: '02:00:00:00:00:20' },
+  { name: '', ip: '192.0.2.21', mac: '02:00:00:00:00:21' }
+]
+const listed = { ...off, clients: {}, networks: ['192.0.2.0/24'], devices: leases, links: ['wan'] }
+
+test('device lists combine leases, networks and offline entries across polling and tabs', async t => {
+  const vm = dashboard(t, { ...listed })
+  assert.doesNotMatch(vm.text(), /Laptop/)
+  vm.actions['linkbond-scope-selected'](true)
+  assert.match(vm.text(), /Devices on the main LAN.*Laptop 192.0.2.20.*Unnamed device 192.0.2.21 · 02:00:00:00:00:21/)
+  assert.match(vm.text(), /Use addresses in 192.0.2.0\/24/)
+  vm.actions['linkbond-client-192.0.2.20'](true)
+  const rejected = {
+    '192.0.2.65/26': '192.0.2.65/26 is not a network address. Use 192.0.2.64/26.',
+    '198.51.100.1': '198.51.100.1 is not a device or network on the main LAN.',
+    '192.0.2.255': '192.0.2.255 is not a device or network on the main LAN.',
+    '192.0.2.20/32': '192.0.2.20 is already selected.',
+    '192.0.2.0/27': '192.0.2.0/27 overlaps 192.0.2.20.',
+    '192.0.2.010': 'Enter an IPv4 address or a network such as 192.168.8.64/26.',
+    '192.0.2.0/0': 'Enter an IPv4 address or a network such as 192.168.8.64/26.'
+  }
+  for (const [entry, error] of Object.entries(rejected)) {
+    vm.edit({ entry })
+    vm.text()
+    vm.actions.Add()
+    assert.equal(vm.clientError, error)
+  }
+  vm.edit({ entry: '192.0.2.64/26' })
+  vm.text()
+  vm.actions.Add()
+  assert.equal(vm.clientError, '')
+  assert.equal(vm.draft.clients, '192.0.2.20 192.0.2.64/26')
+  vm.edit({ entry: '192.0.2.30' })
+  vm.nextConfig = { ...listed, devices: [leases[1], { name: 'Camera', ip: '192.0.2.70', mac: '02:00:00:00:00:70' }] }
+  await vm.refresh()
+  vm.tabs['Link priorities'].on.click()
+  vm.text()
+  vm.tabs.General.on.click()
+  const text = vm.text()
+  assert.match(text, /Camera 192.0.2.70 · in 192.0.2.64\/26/)
+  assert.equal(vm.checkboxes['linkbond-client-192.0.2.70'].attrs.disabled, true)
+  assert.equal(vm.checkboxes['linkbond-client-192.0.2.70'].domProps.checked, true)
+  assert.match(text, /Other selected addresses 192.0.2.20 +· No current lease Remove 192.0.2.64\/26 +Remove/)
+  vm.reply = { ok: true, clients: ['192.0.2.20', '192.0.2.64/26', '192.0.2.30'] }
+  await vm.actions.Apply()
+  assert.deepEqual(vm.calls[0].params, { enabled: false, client: '192.0.2.20 192.0.2.64/26 192.0.2.30', mode: 'redundant',
+    profile: 'vps', clients: ['192.0.2.20', '192.0.2.64/26', '192.0.2.30'] })
+  assert.equal(vm.draft, null)
+  assert.match(vm.text(), /Settings saved/)
+  vm.text()
+  vm.buttons.Remove.on.click()
+  assert.equal(vm.draft.clients, '192.0.2.20 192.0.2.64/26')
+  vm.text()
+  vm.actions.Cancel()
+  assert.equal(vm.draft, null)
+  vm.text()
+  vm.actions['linkbond-scope-all'](true)
+  vm.text()
+  vm.reply = { ok: true, clients: {} }
+  await vm.actions.Apply()
+  assert.deepEqual(vm.calls[1].params, { enabled: false, client: '', mode: 'redundant', profile: 'vps', clients: [] })
+  assert.match(vm.text(), /Settings saved/)
+})
+
+test('a device list holds up to 64 entries and an older router RPC never silently accepts one', async t => {
+  const full = Array.from({ length: 64 }, (_, i) => '192.0.2.' + (i + 100))
+  const vm = dashboard(t, { ...listed, clients: full })
+  vm.text()
+  vm.edit({ entry: '192.0.2.30' })
+  vm.text()
+  vm.actions.Add()
+  assert.equal(vm.clientError, 'Choose up to 64 devices and networks.')
+  vm.actions.Cancel()
+  vm.config = { ...listed, clients: ['192.0.2.20'] }
+  vm.text()
+  vm.actions['linkbond-client-192.0.2.21'](true)
+  vm.text()
+  vm.reply = { ok: true }
+  await vm.actions.Apply()
+  assert.match(vm.text(), /Device settings were not saved.*Update LinkBond/)
+  assert.deepEqual(vm.config.clients, ['192.0.2.20'])
+  assert.equal(vm.draft.clients, '192.0.2.20 192.0.2.21')
+  vm.config = { ...off, client: '192.0.2.20', networks: undefined }
+  vm.text()
+  await vm.actions.Apply()
+  assert.equal(vm.calls.length, 1)
+  assert.match(vm.text(), /Device settings were not saved/)
+  vm.edit({ clients: '192.0.2.21' })
+  vm.text()
+  vm.reply = { ok: true }
+  await vm.actions.Apply()
+  assert.deepEqual(vm.calls[1].params, { enabled: false, client: '192.0.2.21', mode: 'redundant', profile: 'vps' })
+  assert.match(vm.text(), /Settings saved/)
 })
 
 test('link edits survive polling, merge with saved links and reset to Primary', async t => {
@@ -557,4 +660,115 @@ test('a changed connection discards a pending test and old traffic samples', asy
   assert.match(vm.text(), /Check the server/)
   await vm.submit('toggle', false, vm.config)
   assert.deepEqual(vm.calls[1], { method: 'set_config', params: { enabled: false, mode: 'redundant', client: '' } })
+})
+
+function storedView(range = 'hour') {
+  const n = 120, width = 30, now = 1800000000, start = (Math.floor(now / width) - n + 1) * width
+  const fill = value => Array(n).fill(value)
+  const online = fill(0), offline = fill(0), downs = fill(0), rtt = fill(null)
+  for (let i = 100; i < n; i++) {
+    if (i !== 110) [online[i], rtt[i]] = [30, 40 + i % 3]
+  }
+  ;[online[105], offline[105], downs[105]] = [28, 2, 1]
+  return {
+    range, start, width, updated: now, now: now + 1,
+    tunnel: { time: { bonded: online.map((v, i) => v + offline[i]) }, rx: fill(3e7), tx: fill(3e6), peakRx: fill(2e6), peakTx: fill(2e5) },
+    paths: [{ name: 'wan', online, degraded: fill(0), offline, downs, rtt, rttMin: rtt, rttMax: rtt, jitter: rtt, jitterMax: rtt,
+      mos: fill(null), mosMin: fill(null), late: fill(null), rx: fill(0), tx: fill(0) }],
+    events: [{ at: start + 105 * width + 10, kind: 'down', link: 'wan' }, { at: start + 105 * width + 12, kind: 'up', link: 'wan' }]
+  }
+}
+const settle = () => new Promise(resolve => setImmediate(resolve))
+
+test('longer ranges load stored history on selection and every 30 seconds while Minute stays live', async t => {
+  const vm = comparison(t)
+  await vm.refresh()
+  assert.match(vm.text(), /Collecting traffic data/)
+  assert.equal(vm.ranges.Minute.attrs['aria-pressed'], 'true')
+  vm.reply = storedView()
+  vm.ranges.Hour.on.click()
+  assert.match(vm.text(), /Loading connection history/)
+  await settle()
+  assert.deepEqual(vm.calls, [{ method: 'history', params: { range: 'hour' } }])
+  assert.equal(vm.ranges.Hour.attrs['aria-pressed'], 'true')
+  assert.match(vm.text(), /Show.*Latency.*WAN 99\.6% online · 1 dropout/)
+  vm.actions['linkbond-series']('traffic')
+  assert.match(vm.text(), /Download.*Upload/)
+  await vm.refresh()
+  await settle()
+  assert.equal(vm.calls.length, 1)
+  vm.storedAt -= 30000
+  await vm.refresh()
+  await settle()
+  assert.equal(vm.calls.length, 2)
+  vm.ranges.Minute.on.click()
+  await vm.refresh()
+  assert.equal(vm.calls.length, 2)
+  assert.doesNotMatch(vm.text(), /online · 1 dropout/)
+  assert.match(vm.text(), /Collecting traffic data/)
+})
+
+test('an older router RPC without history keeps the live chart and explains the update', async t => {
+  const vm = comparison(t)
+  vm.reply = Promise.reject(new Error('Method not found'))
+  vm.ranges.Day.on.click()
+  await settle()
+  assert.match(vm.text(), /Could not load connection history\. Update LinkBond on the router/)
+  vm.reply = { error: 'Waiting for connection history from the LinkBond service.' }
+  vm.ranges['7 days'].on.click()
+  await settle()
+  assert.match(vm.text(), /Waiting for connection history/)
+  vm.reply = {}
+  vm.ranges.Hour.on.click()
+  await settle()
+  assert.match(vm.text(), /Could not load connection history/)
+  vm.ranges.Minute.on.click()
+  assert.match(vm.text(), /Live traffic.*Download.*Upload/)
+  assert.doesNotMatch(vm.text(), /connection history/)
+})
+
+test('a slow history reply for an earlier range does not replace the current range', async t => {
+  const vm = comparison(t)
+  let finish
+  vm.reply = new Promise(resolve => { finish = resolve })
+  vm.ranges.Hour.on.click()
+  vm.text()
+  vm.reply = storedView('day')
+  vm.ranges.Day.on.click()
+  await settle()
+  finish(storedView('hour'))
+  await settle()
+  assert.equal(vm.stored.range, 'day')
+  assert.match(vm.text(), /WAN 99\.6% online/)
+})
+
+test('stored history draws gaps as no data and keeps a two second dropout visible', async t => {
+  const vm = comparison(t)
+  vm.reply = storedView()
+  vm.ranges.Hour.on.click()
+  await settle()
+  vm.text()
+  const key = name => vm.slider.on.keydown({ key: name, preventDefault() {} })
+  key('End')
+  vm.text()
+  assert.equal(vm.lines[0].match(/M/g).length, 2)
+  const lane = vm.rects.filter(r => r.width !== 600)
+  const rails = lane.filter(r => r.fill === '#0b9974')
+  const drop = lane.filter(r => r.fill === '#d34350')
+  assert.equal(rails.length, 2)
+  assert.equal(drop.length, 1)
+  assert.ok(Number(drop[0].height) > 2 && Number(drop[0].height) < 4)
+  for (let i = 0; i < 14; i++) {
+    vm.text()
+    key('ArrowLeft')
+  }
+  assert.match(vm.text(), /WAN +Online 28 s, Offline 2 s, 1 dropout · 40 ms average \(40–40 ms\).*Events .+ WAN down, .+ WAN up/)
+  assert.match(vm.slider.attrs['aria-valuetext'], /WAN: Online 28 s, Offline 2 s, 1 dropout/)
+  for (let i = 0; i < 5; i++) {
+    vm.text()
+    key('ArrowRight')
+  }
+  assert.match(vm.text(), /LinkBond +No data +WAN +No data/)
+  vm.slider.on.blur()
+  assert.match(vm.text(), /Online.*Degraded.*Offline.*No data.*Up.*Down/)
 })

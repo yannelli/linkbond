@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"maps"
 	"os"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 type routerWatch struct {
 	routes, nft int
+	bell        *os.File
 	audit       time.Time
 	files       map[string][]byte
 	wanNames    map[string]string
@@ -46,7 +48,37 @@ func watchNetlink(protocol int, groups ...int) int {
 	return fd
 }
 
+// A second socket wakes the status loop when a link, address or route
+// changes. The first socket still decides whether anything did.
+func (w *routerWatch) alarm() <-chan struct{} {
+	fd := watchNetlink(syscall.NETLINK_ROUTE, syscall.RTNLGRP_LINK, syscall.RTNLGRP_IPV4_IFADDR, syscall.RTNLGRP_IPV4_ROUTE)
+	if fd < 0 {
+		return nil
+	}
+	bell := os.NewFile(uintptr(fd), "netlink")
+	w.bell = bell
+	wake := make(chan struct{}, 1)
+	go func() {
+		var buf [1]byte
+		for {
+			if _, err := bell.Read(buf[:]); errors.Is(err, os.ErrClosed) {
+				return
+			} else if err != nil {
+				time.Sleep(100 * time.Millisecond) // The kernel dropped notifications.
+			}
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	return wake
+}
+
 func (w *routerWatch) close() {
+	if w.bell != nil {
+		w.bell.Close()
+	}
 	if w.routes >= 0 {
 		syscall.Close(w.routes)
 	}

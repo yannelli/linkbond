@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.13.0
+
+- Keep other traffic fast during a transfer. Packets now wait in LinkBond in a fair queue with CoDel, and the receiver puts each connection in order on its own. A download or one late packet no longer delays calls, browsing and other connections. See the [measurements](PERFORMANCE.md#queues-ordering-and-failover-in-113).
+- Notice a stalled link from the kernel’s TCP acknowledgments in about two round trips, in every mode. Redundant with a Secondary or Backup link moves to it in a fraction of a second and resends what only the stalled link carried.
+- When a link stalls, resend all of its unconfirmed packets on another link, up to 8,192, and wait for them on long paths before giving up on a gap.
+- In Bonded mode, send low-rate flows such as calls, DNS and remote sessions on two links.
+- Replace a silent connection as soon as its link answers again. Retry a failed connection after 0.25 to 2 seconds.
+- Keep the tunnel through a short routing or settings error on the router, and react to a link change without waiting for the next two-second check.
+- Add [connection history](docs/operations.md#connection-history). The router records each link’s online, degraded and offline time, dropouts, delay, jitter, estimated voice quality and traffic, even with the dashboard closed. Choose **Hour**, **Day** or **7 days** above the traffic chart.
+- Route [several devices, addresses and networks](docs/operations.md#routing-scope) through LinkBond. Under **Devices**, choose **Selected devices and networks** and pick up to 64 on the main LAN. Turn LinkBond off before a downgrade.
+- Upgrade both ends. Each end applies the new queueing, link checks and resends to the traffic it sends and the new ordering to the traffic it receives. Older peers keep working.
+
 ## 1.12.1
 
 - Use CUBIC, or Reno where the kernel lacks CUBIC, on every tunnel connection. On a server whose system default is BBR, downloads through the tunnel could fall to a fraction of the link speed. See the [comparison](PERFORMANCE.md#bbr-servers-in-1121).

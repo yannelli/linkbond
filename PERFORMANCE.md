@@ -1,5 +1,71 @@
 # LinkBond performance checks
 
+## Queues, ordering and failover in 1.13
+
+Three things held 1.12 back in the lab. Packets waited in the kernel’s tunnel queue, which drops in bursts and puts a ping behind a download. The receiver kept one order for all connections, so every connection waited for one late packet. And outside Bonded mode, only a heartbeat that stayed silent for two seconds showed that a link had failed.
+
+In 1.13 each sender queues packets per flow with CoDel and passes a new or low-rate flow ahead of a backlog. The receiver reads inner TCP sequence numbers and holds a packet only for an earlier packet of the same connection. Each end reads the kernel’s acknowledgment state for every tunnel connection and treats two round trips without progress as a stall. A stalled link hands all of its unconfirmed packets to another link. Low-rate flows travel on two links. The [operations guide](docs/operations.md#how-to-read-the-dashboard) has the limits and timers.
+
+### Speed, delay and CPU
+
+We used the lab from [1.12](#test-conditions) with the 1.12.1 and 1.13.0 ARM64 builds in alternating order and CUBIC as the host default. Each row is the median of three six-second runs with four iperf3 streams, shown as 1.12.1 → 1.13.0. The loaded delay comes from tunnel pings every 100 ms during the transfer. The idle round trip on the faster link is the first delay in each row, 70 ms on the 22/4 pair and 8 ms on the 120/120 pair.
+
+| Links and mode | Direction | Mbps | CPU s/GB | Loaded p50 ms | Loaded p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 150/50, 40/70 ms, Bonded | Down | 140.32 → 161.13 | 10.36 → 9.10 | 82 → 65 | 121 → 67 |
+|  | Up | 29.17 → 29.02 | 34.40 → 35.42 | 166 → 66 | 235 → 75 |
+| 150/50, 100/130 ms, Bonded | Down | 80.39 → 123.37 | 13.29 → 10.92 | 116 → 107 | 199 → 135 |
+|  | Up | 28.16 → 31.96 | 31.64 → 35.05 | 131 → 129 | 285 → 154 |
+| 22/4, Bonded | Down | 20.62 → 20.62 | 38.15 → 38.78 | 193 → 110 | 340 → 121 |
+|  | Up | 30.05 → 34.06 | 28.29 → 24.44 | 137 → 93 | 232 → 103 |
+| 120/120, Bonded | Down | 204.99 → 211.62 | 8.84 → 10.46 | 39 → 18 | 47 → 19 |
+|  | Up | 210.86 → 212.00 | 8.44 → 10.02 | 38 → 18 | 42 → 19 |
+| 150/50, 40/70 ms, 0.05% loss, Bonded | Down | 103.45 → 128.97 | 11.08 → 10.07 | 82 → 56 | 178 → 109 |
+| 150/50, 40/70 ms, Bonded, second link Secondary | Down | 147.31 → 158.67 | 9.62 → 10.84 | 95 → 62 | 120 → 67 |
+| 150/50, 40/70 ms, Bonded, BBR inside the tunnel | Down | 157.62 → 156.93 | 11.33 → 11.98 | 106 → 66 | 123 → 68 |
+| 150/50, 40/70 ms, Redundant | Down | 128.97 → 128.97 | 10.85 → 10.77 | 165 → 153 | 240 → 221 |
+
+At 100/130 ms the three 1.13.0 downloads ranged from 111.14 to 129.32 Mbps and the 1.12.1 downloads from 50.85 to 88.25 Mbps. Redundant mode kept its delay under load, because each tunnel connection still fills its link’s own queue. CPU per GB rose by about a fifth on the 120/120 pair, where the flow queue and the per-connection ordering add work for every packet and speed did not change. Elsewhere it moved between 18% lower and 13% higher.
+
+A 60 Mbit/s UDP stream lost 1.50% of its packets with 1.12.1 and 0.005% with 1.13.0. A 1 Mbit/s stream lost none with either.
+
+### Link failures
+
+Each run lasted nine seconds on the 150/50 pair at 40/70 ms, with tunnel pings every 20 ms. Two seconds in, the faster link changed as the first column says. The table shows 1.12.0 → 1.13.0 from one run each: the longest gap between ping replies, and the number of replies that took over 250 ms. The download columns come from a second run with four iperf3 streams.
+
+| Event on the faster link | Mode | Idle: longest gap ms | Idle: late replies | Download: longest gap ms | Download: late replies | Download Mbps |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Cut in both directions for 3.5 s | Bonded | 158 → 44 | 0 → 0 | 213 → 212 | 18 → 3 | 79.0 → 79.8 |
+|  | Balanced | 142 → 61 | 0 → 0 | 269 → 216 | 5 → 3 | 63.4 → 75.7 |
+|  | Redundant | 36 → 37 | 0 → 0 | 575 → 427 | 292 → 179 | 56.4 → 82.4 |
+|  | Bonded, second link Backup | 144 → 144 | 0 → 0 | 940 → 515 | 10 → 20 | 75.8 → 72.7 |
+|  | Redundant, second link Backup | 1689 → 146 | 65 → 0 | 1531 → 386 | 222 → 163 | 47.5 → 84.5 |
+| Cut from the server only for 3.5 s | Bonded | 180 → 61 | 0 → 0 | 250 → 214 | 11 → 1 | 63.0 → 78.5 |
+|  | Balanced | 180 → 61 | 0 → 0 | 257 → 222 | 12 → 1 | 57.4 → 71.0 |
+|  | Redundant | 36 → 39 | 0 → 0 | 588 → 468 | 263 → 114 | 56.4 → 83.9 |
+|  | Bonded, second link Backup | 179 → 158 | 0 → 0 | 633 → 256 | 28 → 7 | 74.6 → 49.9 |
+|  | Redundant, second link Backup | 1691 → 195 | 68 → 0 | 2331 → 367 | 113 → 160 | 36.6 → 79.3 |
+| 30% loss and 150 ms more delay for 4 s | Bonded | 177 → 61 | 0 → 0 | 453 → 208 | 14 → 2 | 64.2 → 63.7 |
+|  | Balanced | 160 → 62 | 0 → 0 | 279 → 199 | 20 → 2 | 66.1 → 57.9 |
+|  | Redundant | 39 → 40 | 0 → 0 | 560 → 483 | 186 → 152 | 85.2 → 82.1 |
+|  | Bonded, second link Backup | 163 → 141 | 5 → 0 | 712 → 304 | 36 → 27 | 72.9 → 23.4 |
+|  | Redundant, second link Backup | 752 → 253 | 66 → 6 | 1447 → 368 | 79 → 139 | 75.1 → 28.2 |
+| Three cuts of 1 s | Bonded | 161 → 60 | 0 → 0 | 358 → 219 | 21 → 3 | 49.7 → 72.2 |
+|  | Balanced | 174 → 62 | 0 → 0 | 214 → 205 | 12 → 2 | 53.5 → 77.7 |
+|  | Redundant | 37 → 51 | 0 → 0 | 598 → 622 | 191 → 102 | 67.6 → 73.3 |
+|  | Bonded, second link Backup | 752 → 179 | 22 → 0 | 964 → 295 | 84 → 16 | 60.1 → 34.8 |
+|  | Redundant, second link Backup | 1661 → 162 | 105 → 0 | 1577 → 502 | 172 → 65 | 72.0 → 59.1 |
+
+Up to two pings sent as a run ends count as lost in both versions, so the table leaves lost pings out. Counting those, 1.13.0 lost at most 20 pings in a run and 1.12.0 at most 148.
+
+Download speed through a brownout with a Backup link varied widely between runs in both versions. Three more downloads each gave medians of 57.0 → 65.1 Mbps in Bonded and 24.4 → 70.7 Mbps in Redundant.
+
+With a transfer running, a failure still delays pings by 0.2 to 0.6 seconds while the surviving link takes over the stalled link’s packets and the transfer’s backlog. Redundant mode under a download still shows many late replies for the reason above.
+
+### Mixed versions and integrity
+
+A 1.13.0 server with a 1.12.1 client measured 138.40 and 29.22 Mbps down and up on the 150/50 pair, and a 1.12.1 server with a 1.13.0 client 155.19 and 29.62. With a 1.4.0 peer the same test passed in both roles. Two 40 MiB transfers, one in each direction, completed through an 8.5-second cut of one link with matching SHA-256 hashes, and both links rejoined the same session.
+
 ## BBR servers in 1.12.1
 
 When a server used BBR as its system default, its tunnel connections carried a fraction of the link speed and the second link carried little or nothing. The likely cause is that LinkBond limits the data in flight on each path from the delivery rate it measures, and BBR paces a connection from the delivery rate it measures in turn, so each estimate keeps the other low. Since 1.12.1 each end sets CUBIC on its own tunnel connections and leaves the system default alone. It uses Reno if the kernel cannot provide CUBIC. `sysctl net.ipv4.tcp_congestion_control` shows a host's default.

@@ -40,7 +40,8 @@ package.preload.cjson = function()
     }
 end
 local files = {
-    ['/tmp/dhcp.leases'] = {'0 mac 192.0.2.10 Work *', '1 mac 192.0.2.12 Old *', '0 mac 198.51.100.5 Guest *'}
+    ['/tmp/dhcp.leases'] = {'0 02:00:00:00:00:10 192.0.2.10 Work *', '1 02:00:00:00:00:12 192.0.2.12 Old *',
+        '0 02:00:00:00:00:05 198.51.100.5 Guest *', '0 02:00:00:00:00:01 192.0.2.1 Router *'}
 }
 io.open = function(path)
     if files[path] then
@@ -74,7 +75,8 @@ ngx = { pipe = { spawn = function(argv)
 end } }
 local rpc = dofile('rpc.lua')
 local cfg = rpc.get_config()
-assert(not cfg.paired and #cfg.devices == 1 and cfg.devices[1].name == 'Work')
+assert(not cfg.paired and #cfg.devices == 1 and cfg.devices[1].name == 'Work' and cfg.devices[1].mac == '02:00:00:00:00:10')
+assert(cfg.client == '' and #cfg.clients == 0 and #cfg.networks == 1 and cfg.networks[1] == '192.0.2.0/24')
 assert(not next(cfg.priorities) and table.concat(cfg.links, ' ') == 'wan secondwan')
 assert(cfg.hasAutoSocks == false and not next(cfg.socksLinks))
 assert(cfg.tailscale == false and cfg.wireguard == false and cfg.vpnFallback == 'wan')
@@ -141,6 +143,46 @@ assert(rpc.set_config({enabled = false, client = '', vpnFallback = 'wan'}).ok)
 assert(values.tailscale == '0' and values.wireguard == '1' and values.vpn_fallback == 'wan')
 assert(rpc.set_config({enabled = false, client = '', wireguard = false}).ok)
 assert(values.wireguard == '0')
+local function scope(enable, clients, client)
+    return rpc.set_config({enabled = enable, client = client or '', clients = clients})
+end
+local many_hosts, too_many_hosts = {}, {}
+for i = 2, 66 do too_many_hosts[#too_many_hosts + 1] = '192.0.2.' .. i end
+for i = 1, 64 do many_hosts[i] = too_many_hosts[i] end
+writes = 0
+for _, invalid in ipairs({'192.0.2.10', {'192.0.2.10', 'x'}, {bad = '192.0.2.10'}, {false}, {'192.0.2.1'}, {'192.0.2.0'},
+        {'192.0.2.255'}, {'192.0.2.010'}, {'192.0.2.256'}, {'192.0.2.10/'}, {'192.0.2.0/024'}, {'192.0.2.0/0'},
+        {'0.0.0.0/0'}, {'224.0.0.0/4'}, {'127.0.0.1'}, {'198.51.100.5'}, {'192.0.2.65/26'}, {'192.0.2.0/23'},
+        {'192.0.2.10', '192.0.2.10'}, {'192.0.2.0/25', '192.0.2.10'}, {'192.0.2.10', '192.0.2.10/32'}, {'192.0.2.10 192.0.2.11'}, too_many_hosts}) do
+    local result = scope(true, invalid)
+    assert(result.error and writes == 0, tostring(invalid[1]))
+end
+assert(scope(true, too_many_hosts).error == 'Choose up to 64 devices and networks.')
+assert(scope(true, {'192.0.2.65/26'}).error == '192.0.2.65/26 is not a network address. Use 192.0.2.64/26.')
+assert(scope(true, {'192.0.2.0/25', '192.0.2.10/32'}).error == '192.0.2.10 overlaps 192.0.2.0/25.')
+assert(scope(true, many_hosts).ok and #values.clients == 64)
+result = scope(false, {'192.0.2.10', '192.0.2.64/26', '192.0.2.200/32', '192.0.2.128/30'})
+assert(result.ok and table.concat(result.clients, ' ') == '192.0.2.10 192.0.2.64/26 192.0.2.200 192.0.2.128/30')
+assert(table.concat(values.clients, ' ') == values.client and values.client == '192.0.2.10 192.0.2.64/26 192.0.2.200 192.0.2.128/30')
+cfg = rpc.get_config()
+assert(cfg.client == values.client and #cfg.clients == 4 and cfg.clients[2] == '192.0.2.64/26')
+-- A cached older dashboard sends one address or none in client.
+assert(rpc.set_config({enabled = false, client = '192.0.2.20'}).ok and values.client == '192.0.2.20' and #values.clients == 1)
+assert(rpc.set_config({enabled = false, client = ''}).ok and values.client == nil and values.clients == nil)
+assert(rpc.set_config({enabled = false, client = '192.0.2.10 192.0.2.64/26'}).ok and #values.clients == 2)
+-- An older package changed client after the list was saved.
+values.client = '192.0.2.30'
+cfg = rpc.get_config()
+assert(cfg.client == '192.0.2.30' and #cfg.clients == 1 and cfg.clients[1] == '192.0.2.30')
+values.client = nil
+assert(#rpc.get_config().clients == 0)
+-- Saved entries outside a changed LAN block only a change or turning on.
+values.client, values.clients = '198.51.100.5', nil
+writes = 0
+assert(rpc.set_config({enabled = false, client = '198.51.100.5'}).ok and values.clients[1] == '198.51.100.5')
+assert(scope(true, {'198.51.100.5'}).error == '198.51.100.5 is not a device or network on the main LAN.')
+assert(scope(false, {'198.51.100.6'}).error)
+assert(scope(false, {}).ok and values.client == nil and values.clients == nil)
 assert(rpc.pair({code = 'invalid'}).error and calls == 0)
 enabled = '1'
 local pair = {code = code, label = 'Office'}
@@ -191,4 +233,34 @@ during_test = function() status.paths[1].autoSocks = false end
 assert(speed('tunbond', 'upload').stop)
 during_test = function() status.state = 'off' end
 assert(speed('tunbond', 'download').stop)
-print('Router pairing, lease filtering, priorities, Auto SOCKS, VPN settings, connection and speed tests passed.')
+local views, opened = {}, 0
+local open = io.open
+io.open = function(path, mode)
+    if views[path] == nil then return open(path, mode) end
+    opened = opened + 1
+    local data = views[path]
+    return data and { close = function() end, read = function(_, size) assert(size == 524288); return data end }
+end
+local cjson = require 'cjson'
+local decode = cjson.decode
+cjson.decode = function(data)
+    local view = { start = 1700000000, width = 30, tunnel = {}, paths = {}, events = {} }
+    if data == 'hour' or data == 'day' then view.range = data; return view end
+    if data == 'partial' then return { range = 'week', start = 1 } end
+    if data == 'truncated' then error('Expected value') end
+    return decode(data)
+end
+views['/var/run/linkbond-history-hour.json'] = false
+for _, invalid in ipairs({false, 'hour', {}, {range = 'minute'}, {range = 'year'}, {range = {}}}) do
+    assert(rpc.history(invalid).error == 'Choose a valid history range.')
+end
+assert(opened == 0 and rpc.history({range = 'hour'}).error:match('^Waiting'))
+views['/var/run/linkbond-history-hour.json'] = 'hour'
+local history = rpc.history({range = 'hour'})
+assert(history.range == 'hour' and history.width == 30 and math.abs(history.now - os.time()) <= 1)
+views['/var/run/linkbond-history-day.json'] = 'hour'
+views['/var/run/linkbond-history-week.json'] = 'partial'
+assert(rpc.history({range = 'day'}).error and rpc.history({range = 'week'}).error)
+views['/var/run/linkbond-history-week.json'] = 'truncated'
+assert(rpc.history({range = 'week'}).error == 'Could not read the connection history.')
+print('Router pairing, lease filtering, device lists, priorities, Auto SOCKS, VPN settings, connection, speed tests and history passed.')

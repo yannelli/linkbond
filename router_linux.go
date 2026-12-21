@@ -5,8 +5,10 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"sort"
 	"strings"
@@ -67,6 +69,7 @@ type pathReport struct {
 	Drops             uint64  `json:"drops"`
 	Reconnects        uint64  `json:"reconnects"`
 	Error             string  `json:"error"`
+	quality           *probeQuality
 }
 
 type report struct {
@@ -78,6 +81,7 @@ type report struct {
 	Message          string            `json:"message"`
 	Server           string            `json:"server"`
 	Profile          string            `json:"profile"`
+	Scope            []string          `json:"scope,omitempty"`
 	Servers          map[string]string `json:"servers"`
 	Since            int64             `json:"since"`
 	Duplicates       uint64            `json:"duplicates"`
@@ -97,7 +101,7 @@ func (r report) save(file string) error {
 type settings struct {
 	host       bool
 	enabled    bool
-	client     string
+	clients    []string
 	mode       string
 	profile    string
 	priorities map[string]string
@@ -123,6 +127,9 @@ func readSettings(host bool) (settings, error) {
 	if err != nil {
 		return s, err
 	}
+	var client string
+	var clients []string
+	listed := false
 	for _, line := range strings.Split(string(raw), "\n") {
 		k, v, _ := strings.Cut(line, "=")
 		v = strings.Trim(v, "'")
@@ -130,7 +137,10 @@ func readSettings(host bool) (settings, error) {
 		case "linkbond.main.enabled":
 			s.enabled = v == "1"
 		case "linkbond.main.client":
-			s.client = v
+			client = v
+		case "linkbond.main.clients":
+			// uci show prints a list as 'a' 'b'. Entries never contain quotes or spaces.
+			clients, listed = strings.Fields(strings.ReplaceAll(v, "'", " ")), true
 		case "linkbond.main.mode":
 			s.mode = v
 		case "linkbond.main.profile":
@@ -159,10 +169,48 @@ func readSettings(host bool) (settings, error) {
 			}
 		}
 	}
+	// The client option repeats the list for 1.12 and earlier, which reject it
+	// and route nothing. A different value means an older package changed it.
+	if !listed || client != strings.Join(clients, " ") {
+		clients = strings.Fields(client)
+	}
+	if s.clients, err = parseClients(clients); err != nil {
+		return s, err
+	}
 	if s.enabled {
 		err = s.socks.read()
 	}
 	return s, err
+}
+
+const maxClients = 64
+
+// parseClients accepts IPv4 hosts and canonical networks. The route helper
+// checks that each one is on the main LAN.
+func parseClients(entries []string) ([]string, error) {
+	if len(entries) > maxClients {
+		return nil, fmt.Errorf("choose up to %d devices and networks", maxClients)
+	}
+	var prefixes []netip.Prefix
+	for _, entry := range entries {
+		var prefix netip.Prefix
+		addr, err := netip.ParseAddr(entry)
+		if err == nil && addr.Is4() {
+			prefix = netip.PrefixFrom(addr, 32)
+		} else if prefix, err = netip.ParsePrefix(entry); err == nil && (!prefix.Addr().Is4() || prefix.Bits() == 0 || prefix.Bits() == 32 || prefix != prefix.Masked()) {
+			err = errors.New("not a canonical network")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("check device or network %q", entry)
+		}
+		for _, other := range prefixes {
+			if other.Overlaps(prefix) {
+				return nil, fmt.Errorf("device or network %s overlaps %s", entry, other)
+			}
+		}
+		prefixes = append(prefixes, prefix)
+	}
+	return entries, nil
 }
 
 func (s settings) discover(w *routerWatch) ([]uplink, string, error) {
@@ -246,11 +294,34 @@ type path struct {
 }
 
 func (p *path) connect(ctx context.Context, b *bond, server string, config *tls.Config) {
+	address := net.JoinHostPort(server, port)
+	var raw net.Conn
+	pause := 250 * time.Millisecond
 	for ctx.Err() == nil {
-		raw, err := dialWAN(ctx, p.uplink, net.JoinHostPort(server, port), true)
+		var err error
+		if raw == nil {
+			raw, err = p.dial(ctx, address)
+		}
 		if err == nil {
 			p.stats.problem.Store("")
-			err = b.runLane(ctx, tls.Client(raw, config), uint32(p.Index), &p.stats)
+			started := time.Now()
+			lane, stop := context.WithCancel(ctx)
+			next := make(chan net.Conn, 1)
+			go func() {
+				fresh := p.revive(lane, b, address)
+				if fresh != nil {
+					stop()
+				}
+				next <- fresh
+			}()
+			err = b.runLane(lane, tls.Client(raw, config), uint32(p.Index), &p.stats)
+			stop()
+			if raw = <-next; raw != nil {
+				continue
+			}
+			if time.Since(started) > 10*time.Second {
+				pause = 250 * time.Millisecond
+			}
 		}
 		if err != nil {
 			p.stats.problem.Store(err.Error())
@@ -258,8 +329,45 @@ func (p *path) connect(ctx context.Context, b *bond, server string, config *tls.
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(2 * time.Second):
+		case <-time.After(pause):
 		}
+		pause = min(2*time.Second, 2*pause)
+	}
+}
+
+// A connection attempt retries its first packet after one second and then
+// backs off. Starting over keeps the delay after a link returns short.
+func (p *path) dial(ctx context.Context, address string) (net.Conn, error) {
+	attempt, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	return dialWAN(attempt, p.uplink, address, true)
+}
+
+// A stalled connection waits out a growing retransmission timer after its
+// link returns. A new connection gets through as soon as the link does, so
+// try one while the old connection stays silent and switch if it wins.
+func (p *path) revive(ctx context.Context, b *bond, address string) net.Conn {
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+		}
+		if !b.silent(uint32(p.Index)) {
+			continue
+		}
+		attempt, cancel := context.WithTimeout(ctx, time.Second)
+		raw, err := dialWAN(attempt, p.uplink, address, true)
+		cancel()
+		if err != nil {
+			continue
+		}
+		if ctx.Err() == nil && b.silent(uint32(p.Index)) {
+			return raw
+		}
+		raw.Close()
 	}
 }
 
@@ -274,7 +382,7 @@ func (p *path) snapshot() pathReport {
 		totals: p.last.measure(&s.counters), Name: p.Name, Device: p.Device,
 		Online: s.online.Load(), MPTCP: p.Proxy == "" && s.mptcp.Load(), AutoSocks: p.Proxy != "",
 		RTT: float64(s.rtt.Load()) / 1e6, Jitter: float64(s.jitter.Load()) / 1e6,
-		Drops: s.drops.Load(), Reconnects: connections, Error: msg,
+		Drops: s.drops.Load(), Reconnects: connections, Error: msg, quality: s.quality.Load(),
 	}
 }
 
@@ -288,6 +396,9 @@ type session struct {
 	autoRedundant bool
 	fault         chan error
 }
+
+// The tunnel device or the transport failed. Only a new session helps.
+type sessionFault struct{ error }
 
 func startSession() (*session, error) {
 	tun, err := openTunnel(false)
@@ -358,7 +469,7 @@ func (s settings) route(server string, up bool) error {
 		return hostRoutes(server, up)
 	}
 	if up {
-		args := []string{"up", s.client}
+		args := []string{"up", strings.Join(s.clients, " ")}
 		if s.vpn.tailscale {
 			args = append(args, "tailscale")
 		}
@@ -379,7 +490,7 @@ func cleanupHost(server string) error {
 func (s *session) update(ctx context.Context, links []uplink, desired settings, config *tls.Config, r *report, refresh bool) error {
 	select {
 	case err := <-s.fault:
-		return err
+		return sessionFault{err}
 	default:
 	}
 	if refresh {
@@ -451,6 +562,12 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 		}
 		s.routed = true
 	}
+	if !desired.host {
+		r.Scope = desired.clients
+		if len(r.Scope) == 0 {
+			r.Scope = []string{"all"}
+		}
+	}
 	if pending {
 		r.State = "switching"
 		r.Message = "Waiting for the server to confirm the new mode."
@@ -489,6 +606,8 @@ func manage(ctx context.Context, servers map[string]serverProfile, host bool) er
 	for id, server := range servers {
 		labels[id] = server.Label
 	}
+	recorder := openHistory(host)
+	defer recorder.close()
 	var s *session
 	var current string
 	stop := func() {
@@ -518,15 +637,25 @@ func manage(ctx context.Context, servers map[string]serverProfile, host bool) er
 	}()
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
+	var wake, armed <-chan struct{}
+	if watch != nil {
+		wake = watch.alarm()
+		armed = wake
+	}
 	var desired settings
 	var links []uplink
 	var pause string
 	var policy vpnPolicy
 	var err error
+	failures := 0
 	for {
 		refresh := host || watch.changed(time.Now()) || err != nil
 		if refresh {
-			desired, err = readSettings(host)
+			// Keep the last good settings when they cannot be read.
+			var next settings
+			if next, err = readSettings(host); err == nil {
+				desired = next
+			}
 		}
 		if err == nil {
 			vpn = desired.vpn
@@ -563,19 +692,31 @@ func manage(ctx context.Context, servers map[string]serverProfile, host bool) er
 				}
 			}
 		}
+		// Closing the tunnel resets every connection through it. A failed
+		// command is often gone on the next pass, so keep a routed session
+		// through three failed passes unless the session itself failed.
+		tolerable := func(err error) bool {
+			var fault sessionFault
+			return s != nil && s.routed && failures < 3 && !errors.As(err, &fault)
+		}
 		if vpnDirty || vpn.selected() {
-			online := err == nil && desired.enabled && r.State != "paused" && s != nil && s.routed
+			online := (err == nil || tolerable(err)) && desired.enabled && r.State != "paused" && s != nil && s.routed
 			vpnErr := policy.update(vpn, online, refresh)
 			vpnDirty = vpn.selected() || vpnErr != nil
 			err = errors.Join(err, vpnErr)
 		}
-		if err != nil {
+		keep := err != nil && tolerable(err)
+		failures++
+		if err == nil {
+			failures = 0
+		} else {
 			r.State = "error"
 			r.Message = err.Error()
 		}
-		if s != nil && (!desired.enabled || err != nil || r.State == "paused") {
+		if s != nil && (!desired.enabled || r.State == "paused" || (err != nil && !keep)) {
 			stop()
 		}
+		recorder.observe(time.Now(), &r)
 		if err := r.save(file); err != nil {
 			return err
 		}
@@ -583,6 +724,16 @@ func manage(ctx context.Context, servers map[string]serverProfile, host bool) er
 		case <-ctx.Done():
 			return nil
 		case <-tick.C:
+			armed = wake
+		case <-armed:
+			// A link or route changed. Let the burst finish, then take one
+			// early pass. Our own route changes cannot start a busy loop.
+			armed = nil
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(200 * time.Millisecond):
+			}
 		}
 	}
 }

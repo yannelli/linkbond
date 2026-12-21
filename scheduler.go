@@ -19,28 +19,37 @@ var errPriorityServer = errors.New("Upgrade the LinkBond server to 1.5 or later 
 // Estimate the tunnel's delivery rate in each direction from acknowledgments.
 // Ignore quiet intervals between transfers rather than treating them as congestion.
 type deliveryRate struct {
-	start time.Time
-	bytes uint64
-	perMS uint64
+	start     time.Time
+	bytes     uint64
+	perMS     uint64
+	pressedAt time.Time
 }
 
-func (r *deliveryRate) observe(now time.Time, delivered uint64) {
+// A sample taken while the sender had less to send than the path allowed
+// says nothing about the path's limit, so it can raise the estimate but not
+// lower it until five seconds pass without full demand. Reports whether it
+// completed a sample.
+func (r *deliveryRate) observe(now time.Time, delivered uint64, pressed bool) bool {
 	elapsed := now.Sub(r.start)
 	if elapsed > 250*time.Millisecond {
 		r.start, r.bytes = now, 0
-		return
+		return false
 	}
 	r.bytes += delivered
 	if elapsed < 32*time.Millisecond || r.bytes < receiptBytes {
-		return
+		return false
 	}
 	sample := r.bytes / uint64(elapsed.Milliseconds())
+	if pressed {
+		r.pressedAt = now
+	}
 	if sample > r.perMS {
 		r.perMS = sample
-	} else {
+	} else if pressed || now.Sub(r.pressedAt) > 5*time.Second {
 		r.perMS = (7*r.perMS + sample) / 8
 	}
 	r.start, r.bytes = now, 0
+	return true
 }
 
 // The low bit selects the mode. Later requests supersede delayed probes from
@@ -65,8 +74,11 @@ func (b *bond) feedback(id uint32, l *lane, version, received uint64) (uint64, e
 	}
 	now := time.Now()
 	if received > l.acked {
-		b.rate.observe(now, received-l.acked)
-		l.rate.observe(now, received-l.acked)
+		b.rate.observe(now, received-l.acked, true)
+		b.target.Store(int64(b.queueTarget()))
+		if l.rate.observe(now, received-l.acked, l.pressed) {
+			l.pressed = false
+		}
 		l.pending.confirm(received)
 		l.acked = received
 		l.progressAt = now
@@ -87,6 +99,23 @@ func (b *bond) feedback(id uint32, l *lane, version, received uint64) (uint64, e
 	return b.active, nil
 }
 
+func (b *bond) setGapWait() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var fastest, slowest time.Duration
+	for _, l := range b.lanes {
+		if rtt := l.delay(); rtt > 0 {
+			if fastest == 0 || rtt < fastest {
+				fastest = rtt
+			}
+			slowest = max(slowest, rtt)
+		}
+	}
+	b.gapWait.Store(int64(gapWait(fastest, slowest)))
+	// CoDel's interval should cover a round trip through the queue it manages.
+	b.interval.Store(int64(max(codelInterval, 2*slowest)))
+}
+
 func (b *bond) wakeSender() {
 	select {
 	case b.space <- struct{}{}:
@@ -94,13 +123,57 @@ func (b *bond) wakeSender() {
 	}
 }
 
+// Called with b.mu held when the client sends a probe or the server receives one.
+func (l *lane) probed(now time.Time) {
+	if !l.probedAt.IsZero() {
+		gap := now.Sub(l.probedAt)
+		l.every, l.lastGap = max(gap, l.lastGap), gap
+	}
+	l.probedAt = now
+}
+
+// Feedback arrives at least once per probe interval on a working path.
+// Allow two intervals and a sudden 250 ms of extra delay.
+func (l *lane) patience() time.Duration {
+	if l.every == 0 {
+		return 2 * time.Second
+	}
+	return min(2*time.Second, max(650*time.Millisecond, 2*l.every+250*time.Millisecond))
+}
+
+// A packet that arrives behind a later one on the same path is a retry of
+// data stranded elsewhere. Until the other paths answer again, assume the
+// peer cannot hear them either, so replies do not wait for a second stall.
+func (b *bond) doubtOthers(l *lane) {
+	now := time.Now()
+	for _, other := range b.lanes {
+		if other != l {
+			other.doubtAt = now
+		}
+	}
+}
+
+// Reports a path that has been quiet well past its liveness window.
+func (b *bond) silent(id uint32) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	l := b.lanes[id]
+	if l == nil || l.feedbackAt.IsZero() {
+		return false
+	}
+	return time.Since(l.feedbackAt) > l.patience()+500*time.Millisecond || (l.kernel.stalled && time.Since(l.kernel.movedAt) > time.Second)
+}
+
 func (l *lane) available(now time.Time) bool {
-	return now.Sub(l.feedbackAt) <= 2*time.Second && !l.stuck(now)
+	return now.Sub(l.feedbackAt) <= l.patience() && !l.feedbackAt.Before(l.doubtAt) && !l.kernel.stalled && !l.stuck(now)
 }
 
 // A full queue or growing delay can admit Secondary, never Backup. Count
 // bytes in excess of a normal round trip, not a slow link's propagation time.
-func (l *lane) congested() bool {
+func (l *lane) congested(now time.Time) bool {
+	if l.losing(now) {
+		return true
+	}
 	rtt := time.Duration(l.stats.rtt.Load())
 	if queued := len(l.queue); queued > 0 && queued*2 >= cap(l.queue) {
 		return true
@@ -119,7 +192,7 @@ func (b *bond) trafficTier(now time.Time) linkTier {
 		if l.stats.tier == backup || !l.available(now) {
 			continue
 		}
-		if l.stats.tier == primary && !l.congested() {
+		if l.stats.tier == primary && !l.congested(now) {
 			return primary
 		}
 		through = secondary
@@ -133,7 +206,11 @@ func (b *bond) trafficTier(now time.Time) linkTier {
 func (b *bond) choosePath(now time.Time) *lane {
 	if len(b.lanes) == 1 {
 		for _, l := range b.lanes {
-			if len(l.queue) == cap(l.queue) || !l.available(now) || !l.hasCredit(l.delay(), 0, !now.Before(l.resumeAt), false) {
+			if !l.available(now) {
+				return nil
+			}
+			if len(l.queue) == cap(l.queue) || !l.hasCredit(l.delay(), 0, !now.Before(l.resumeAt), false) {
+				l.pressed = true
 				return nil
 			}
 			return l
@@ -155,7 +232,7 @@ func (b *bond) choosePath(now time.Time) *lane {
 		}
 	}
 	for _, l := range b.lanes {
-		if l.stats.tier > through || len(l.queue) == cap(l.queue) || !l.available(now) {
+		if l.stats.tier > through || !l.available(now) {
 			continue
 		}
 		rtt := l.delay()
@@ -165,7 +242,8 @@ func (b *bond) choosePath(now time.Time) *lane {
 		lead := min(reorderWait, max(0, slowest-rtt)) / 2
 		rate := l.rate.perMS
 		limited := rtt-fastest > progressInterval || (rate > 0 && 2*rate < peak)
-		if !l.hasCredit(rtt, lead, rtt == fastest, limited) {
+		if len(l.queue) == cap(l.queue) || !l.hasCredit(rtt, lead, rtt == fastest, limited) {
+			l.pressed = true
 			continue
 		}
 		flight := l.assigned - l.acked
@@ -226,12 +304,17 @@ func (l *lane) account(frame *packetFrame, now time.Time) {
 	l.assigned += uint64(frame.n)
 }
 
-// Called with b.mu held by the TUN reader. Release it while waiting
-// for a writer or a recovered path, but never send into a replacement session.
-func (b *bond) stripe(frame *packetFrame) {
+// Called with b.mu held. With wait, release it while waiting for a writer or
+// a recovered path, but never send into a replacement session. Without
+// wait, report false when no path has room. The packet gets its sequence
+// only once a path takes it.
+func (b *bond) stripe(frame *packetFrame, wait bool) bool {
 	now := time.Now()
 	l := b.choosePath(now)
 	if l == nil {
+		if !wait {
+			return false
+		}
 		peer := b.peer
 		timer := time.NewTimer(1250 * time.Millisecond)
 		defer timer.Stop()
@@ -242,7 +325,7 @@ func (b *bond) stripe(frame *packetFrame) {
 				b.mu.Lock()
 				if b.peer != peer {
 					frame.release()
-					return
+					return true
 				}
 				now = time.Now()
 				l = b.choosePath(now)
@@ -250,19 +333,43 @@ func (b *bond) stripe(frame *packetFrame) {
 				frame.release()
 				b.mu.Lock()
 				if b.peer == peer {
-					b.sequence--
 					for _, p := range b.lanes {
 						p.stats.drops.Add(1)
 					}
 				}
-				return
+				return true
 			}
 		}
 	}
+	b.sequence++
+	order.PutUint64(frame.buf[2:], b.sequence)
 	order.PutUint16(frame.buf[:], dataStriped|uint16(frame.n))
 	l.account(frame, now)
 	if len(b.lanes) > 1 {
 		l.pending.remember(l.assigned, frame.retain())
+		if frame.thin {
+			b.copyThin(frame, l, now)
+		}
 	}
 	l.queue <- frame
+	return true
+}
+
+// A low-rate flow costs little to send twice, and then it does not wait
+// for anyone to notice a stalled path. The receiver keeps the first copy.
+func (b *bond) copyThin(frame *packetFrame, first *lane, now time.Time) {
+	through := b.trafficTier(now)
+	var second *lane
+	for _, l := range b.lanes {
+		if l == first || l.stats.tier > through || len(l.queue) == cap(l.queue) || !l.available(now) {
+			continue
+		}
+		if second == nil || l.delay() < second.delay() {
+			second = l
+		}
+	}
+	if second != nil {
+		second.account(frame, now)
+		second.queue <- frame.retain()
+	}
 }

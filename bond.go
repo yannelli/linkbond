@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -33,6 +34,8 @@ const (
 	legacyProtocol = "linkbond/3"
 	queueWait      = 250 * time.Millisecond
 	copyWait       = 4 * time.Millisecond
+	probeFast      = 200 * time.Millisecond // For the first two seconds, to learn the round trip time.
+	probeIdle      = time.Second
 	recordSize     = 16 << 10
 )
 
@@ -77,18 +80,29 @@ type health struct {
 
 type lane struct {
 	conn            *tls.Conn
+	sys             syscall.RawConn // Nil when the kernel cannot report on the WAN path.
+	kernel          kernelWatch
+	recent          copyRing
 	legacy          bool
 	queue           chan *packetFrame
 	stats           *health
 	stalled         bool // Only the TUN reader updates this flag.
 	assigned, acked uint64
 	feedbackAt      time.Time
+	probedAt        time.Time
+	every, lastGap  time.Duration // Longest and latest of the last two probe intervals.
+	top             uint64        // Highest striped sequence received on this path.
+	doubtAt         time.Time
 	progressAt      time.Time
 	resumeAt        time.Time
+	repairedAt      time.Time
+	penalty         time.Duration
 	rate            deliveryRate
+	pressed         bool // The sender wanted to give this path more than its credit allowed.
 	baseRTT         time.Duration
 	baseAt          time.Time
 	pending         repairWindow
+	shed            codel // Copies only. Only the writer uses it.
 	received        atomic.Uint64
 	partialReceipts atomic.Bool
 	receipt         chan struct{}
@@ -102,12 +116,17 @@ type bond struct {
 	mu                sync.Mutex
 	peer              [16]byte
 	lanes             map[uint32]*lane
+	learned           map[uint32]learnedPath
 	seen              window
 	requested, active uint64
 	sequence          uint64
 	space             chan struct{}
 	progress          *time.Timer
 	reorder           reorderQueue
+	gapWait           atomic.Int64
+	front             frontQueue
+	sending           sync.Mutex   // Held while a packet moves to the paths, in TUN order.
+	target, interval  atomic.Int64 // CoDel settings for the front queue.
 	rate              deliveryRate
 	counters
 	duplicates, remoteDuplicates atomic.Uint64
@@ -116,6 +135,10 @@ type bond struct {
 func newBond(tun io.ReadWriter, server bool) *bond {
 	b := &bond{tun: tun, server: server, lanes: make(map[uint32]*lane), space: make(chan struct{}, 1)}
 	rand.Read(b.epoch[:])
+	b.gapWait.Store(int64(reorderWait))
+	b.front.ready = make(chan struct{}, 1)
+	b.target.Store(int64(codelTarget))
+	b.interval.Store(int64(codelInterval))
 	return b
 }
 
@@ -132,16 +155,39 @@ func (b *bond) attach(id uint32, epoch [16]byte, l *lane) {
 		b.active = 0
 		b.sequence = 0
 		b.rate = deliveryRate{}
+		clear(b.learned)
 		b.duplicates.Store(0)
 		b.peer = epoch
 		b.remoteDuplicates.Store(0)
 	}
+	now := time.Now()
 	if old := b.lanes[id]; old != nil {
 		old.conn.NetConn().Close()
 		delete(b.lanes, id)
-		b.repair(old, time.Now())
+		b.repair(old, now)
+		b.learn(id, old, now)
 	}
+	// A reconnected path starts from what its last connection measured.
+	if known, ok := b.learned[id]; ok && now.Sub(known.at) < 30*time.Second {
+		l.rate.perMS, l.baseRTT, l.baseAt = known.perMS, known.baseRTT, now
+	}
+	delete(b.learned, id)
 	b.lanes[id] = l
+}
+
+type learnedPath struct {
+	perMS   uint64
+	baseRTT time.Duration
+	at      time.Time
+}
+
+func (b *bond) learn(id uint32, l *lane, now time.Time) {
+	if l.rate.perMS > 0 {
+		if b.learned == nil {
+			b.learned = make(map[uint32]learnedPath)
+		}
+		b.learned[id] = learnedPath{l.rate.perMS, l.baseRTT, now}
+	}
 }
 
 func (b *bond) detach(id uint32, l *lane) {
@@ -150,8 +196,11 @@ func (b *bond) detach(id uint32, l *lane) {
 	if b.lanes[id] == l {
 		delete(b.lanes, id)
 		b.repair(l, time.Now())
+		b.learn(id, l, time.Now())
 	}
 	l.pending.clear()
+	b.replay(l, time.Now())
+	l.recent.clear()
 	for len(l.queue) > 0 {
 		(<-l.queue).release()
 	}
@@ -160,68 +209,133 @@ func (b *bond) detach(id uint32, l *lane) {
 
 func (b *bond) sendPackets() error {
 	defer b.reorder.reset()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.forward()
+	}()
 	var busy []*lane
-	for {
+	var err error
+	for err == nil {
 		frame := getFrame(0)
-		n, err := b.tun.Read(frame.buf[header:])
-		if err != nil {
-			frame.release()
-			return err
-		}
+		var n int
+		n, err = b.tun.Read(frame.buf[header:])
 		// An address the peer rejects would leave a hole in its reorder queue.
-		if n > mtu || !validPacket(frame.buf[header:header+n], !b.server) {
+		if err != nil || n > mtu || !validPacket(frame.buf[header:header+n], !b.server) {
 			frame.release()
 			continue
 		}
 		frame.n = n
 		b.tx.Add(uint64(n))
-		b.mu.Lock()
-		if len(b.lanes) == 0 {
-			b.mu.Unlock()
-			frame.release()
-			continue
-		}
-		b.sequence++
-		order.PutUint64(frame.buf[2:], b.sequence)
-		if b.active&1 != 0 {
-			b.stripe(frame)
-			if len(b.lanes) > 1 {
-				b.watchProgress()
-			}
-			b.mu.Unlock()
-			continue
-		}
-		order.PutUint16(frame.buf[:], uint16(n))
-		sent := false
-		now := time.Now()
-		through := backup
-		if len(b.lanes) > 1 {
-			through = b.trafficTier(now)
-		}
-		for _, l := range b.lanes {
-			// A new v4 server lane has no priority until its first client probe.
-			if l.stats.tier > through || (b.server && !l.legacy && l.feedbackAt.IsZero()) {
+		b.front.note(frame, time.Now())
+		// With nothing waiting, skip the queue and the wakeup it costs.
+		if b.sending.TryLock() {
+			direct := b.front.count.Load() == 0 && b.send(frame, false, &busy)
+			b.sending.Unlock()
+			if direct {
 				continue
 			}
-			frame.retain()
-			select {
-			case l.queue <- frame:
-				sent = true
-				if l.stalled && len(l.queue) <= cap(l.queue)/2 {
-					l.stalled = false
-				}
-			default:
-				busy = append(busy, l)
-			}
+		}
+		b.front.push(frame)
+	}
+	b.front.close()
+	<-done
+	return err
+}
+
+// One receipt of data should not look like a standing queue on a slow
+// tunnel. Called with b.mu held.
+func (b *bond) queueTarget() time.Duration {
+	if b.rate.perMS == 0 {
+		return codelTarget
+	}
+	return min(codelCeiling, max(codelTarget, time.Duration(3*receiptBytes/2/b.rate.perMS)*time.Millisecond))
+}
+
+// Drain the front queue. Waits for a path here, never in the TUN reader.
+func (b *bond) forward() {
+	var busy []*lane
+	for {
+		b.sending.Lock()
+		frame := b.front.take(time.Now(), time.Duration(b.target.Load()), time.Duration(b.interval.Load()))
+		if frame != nil {
+			b.send(frame, true, &busy)
+		}
+		b.sending.Unlock()
+		if frame == nil && !b.front.wait() {
+			return
+		}
+	}
+}
+
+// Hand one packet to the paths. Called with b.sending held. Without wait it
+// reports false and leaves the packet alone when no path can take it now.
+func (b *bond) send(frame *packetFrame, wait bool, busy *[]*lane) bool {
+	b.mu.Lock()
+	if len(b.lanes) == 0 {
+		b.mu.Unlock()
+		frame.release()
+		return true
+	}
+	if b.active&1 != 0 {
+		sent := b.stripe(frame, wait)
+		if sent && len(b.lanes) > 1 {
+			b.watchProgress()
 		}
 		b.mu.Unlock()
-		if len(busy) > 0 {
-			sendBusyCopies(busy, frame, sent)
-			clear(busy)
-			busy = busy[:0]
-		}
-		frame.release()
+		return sent
 	}
+	b.sequence++
+	order.PutUint64(frame.buf[2:], b.sequence)
+	order.PutUint16(frame.buf[:], uint16(frame.n))
+	sent := false
+	now := time.Now()
+	through := backup
+	if len(b.lanes) > 1 {
+		through = b.trafficTier(now)
+	}
+	var only *lane
+	carriers := 0
+	for _, l := range b.lanes {
+		// A new v4 server lane has no priority until its first client probe.
+		if l.stats.tier > through || (b.server && !l.legacy && l.feedbackAt.IsZero()) {
+			continue
+		}
+		carriers++
+		frame.retain()
+		select {
+		case l.queue <- frame:
+			sent, only = true, l
+			if l.stalled && len(l.queue) <= cap(l.queue)/2 {
+				l.stalled = false
+			}
+		default:
+			*busy = append(*busy, l)
+		}
+	}
+	if !sent && !wait {
+		for range *busy {
+			frame.release()
+		}
+		clear(*busy)
+		*busy = (*busy)[:0]
+		b.sequence--
+		b.mu.Unlock()
+		return false
+	}
+	// No receipt covers a copy. If its only path stalls, resend it.
+	if carriers == 1 && only != nil && len(b.lanes) > 1 {
+		only.recent.add(frame.retain(), now)
+	}
+	b.watchProgress()
+	b.mu.Unlock()
+	if len(*busy) > 0 {
+		sendBusyCopies(*busy, frame, sent)
+		clear(*busy)
+		*busy = (*busy)[:0]
+	}
+	frame.release()
+	return true
 }
 
 // Waiting on every extra copy paces the tunnel to the slowest WAN, even
@@ -279,6 +393,11 @@ func (b *bond) deliver(id uint32, l *lane, seq uint64, packet []byte, striped bo
 		return net.ErrClosed
 	}
 	if striped {
+		if seq > l.top {
+			l.top = seq
+		} else {
+			b.doubtOthers(l)
+		}
 		total := l.received.Add(uint64(len(packet)))
 		if total%receiptBytes < uint64(len(packet)) {
 			l.notifyReceipt()
@@ -308,6 +427,30 @@ func (l *lane) notifyReceipt() {
 	}
 }
 
+// A copy that waited too long behind a slow path is worth less than the
+// delay it adds. Striped packets must arrive, so they always pass.
+func (l *lane) keep(frame *packetFrame, now time.Time) bool {
+	if order.Uint16(frame.buf[:])&0xf000 != 0 || !l.shed.drop(now, now.Sub(frame.at), copyTarget, codelInterval, len(l.queue) > 0) {
+		return true
+	}
+	frame.release()
+	l.stats.drops.Add(1)
+	return false
+}
+
+func (l *lane) pull(now time.Time) *packetFrame {
+	for {
+		select {
+		case frame := <-l.queue:
+			if l.keep(frame, now) {
+				return frame
+			}
+		default:
+			return nil
+		}
+	}
+}
+
 func (l *lane) write(frame []byte) error {
 	l.conn.SetWriteDeadline(time.Now().Add(4 * time.Second))
 	_, err := l.conn.Write(frame)
@@ -315,14 +458,20 @@ func (l *lane) write(frame []byte) error {
 }
 
 func (b *bond) writer(ctx context.Context, l *lane, started time.Time) error {
-	tick := time.NewTicker(time.Second)
+	every := probeFast
+	tick := time.NewTimer(every)
 	defer tick.Stop()
+	if b.server {
+		tick.Stop() // Only the client probes.
+	}
 	var lastReceipt uint64
 	var batch [recordSize]byte
 	probe := func() error {
 		var ping [header + pingSize + 1]byte
 		b.mu.Lock()
 		tier, generation := l.stats.tier, b.requested
+		l.probed(time.Now())
+		b.watchProgress()
 		b.mu.Unlock()
 		n := pingSize
 		if !l.legacy {
@@ -348,15 +497,22 @@ func (b *bond) writer(ctx context.Context, l *lane, started time.Time) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-tick.C:
-			if !b.server {
-				if err := probe(); err != nil {
-					return err
-				}
+		case now := <-tick.C:
+			if err := probe(); err != nil {
+				return err
 			}
+			// Slow down in steps the peer's liveness window can follow.
+			if now.Sub(started) > 2*time.Second {
+				every = min(probeIdle, max(probeFast, 2*l.lastGap))
+			}
+			tick.Reset(every)
 			continue
 		case <-l.receipt:
 		case frame = <-l.queue:
+		}
+		now := time.Now()
+		if frame != nil && !l.keep(frame, now) {
+			frame = l.pull(now)
 		}
 		out := batch[:0]
 		total := l.received.Load()
@@ -368,18 +524,16 @@ func (b *bond) writer(ctx context.Context, l *lane, started time.Time) error {
 		} else if frame == nil {
 			continue
 		}
-		if err := b.writeBatch(l, frame, out); err != nil {
+		if err := b.writeBatch(l, frame, out, now); err != nil {
 			return err
 		}
 	}
 }
 
 // Combine a due receipt and queued data without waiting for another frame.
-func (b *bond) writeBatch(l *lane, frame *packetFrame, out []byte) error {
+func (b *bond) writeBatch(l *lane, frame *packetFrame, out []byte, now time.Time) error {
 	if frame == nil {
-		select {
-		case frame = <-l.queue:
-		default:
+		if frame = l.pull(now); frame == nil {
 			return l.write(out)
 		}
 	}
@@ -397,10 +551,13 @@ func (b *bond) writeBatch(l *lane, frame *packetFrame, out []byte) error {
 		frame.release()
 		for available > 0 && len(out)+header+mtu <= cap(out) {
 			next := <-l.queue
+			available--
+			if !l.keep(next, now) {
+				continue
+			}
 			out = append(out, next.bytes()...)
 			payload += next.n
 			next.release()
-			available--
 		}
 		err = l.write(out)
 	}
@@ -415,6 +572,7 @@ func (b *bond) readFrames(id uint32, l *lane, started time.Time) error {
 	var buf [header + mtu]byte
 	var lastRTT, jitter time.Duration
 	var quality probeQuality
+	var sampled time.Time
 	var lastReceipt uint64
 	var mptcp bool
 	if b.server {
@@ -457,11 +615,15 @@ func (b *bond) readFrames(id uint32, l *lane, started time.Time) error {
 				l.stats.tier = linkTier(payload[pingSize])
 				b.mu.Unlock()
 			}
+			b.mu.Lock()
+			l.probed(time.Now())
+			b.mu.Unlock()
 			gen, err := b.feedback(id, l, order.Uint64(payload), order.Uint64(payload[8:]))
 			if err != nil {
 				return err
 			}
 			l.stats.rtt.Store(int64(min(order.Uint64(payload[16:]), uint64(6*time.Second))))
+			b.setGapWait()
 			order.PutUint16(buf[:2], pongFrame|pongSize)
 			order.PutUint64(buf[header:], b.duplicates.Load())
 			buf[header+8] = 0
@@ -482,15 +644,19 @@ func (b *bond) readFrames(id uint32, l *lane, started time.Time) error {
 			if _, err := b.feedback(id, l, order.Uint64(payload[17:]), order.Uint64(payload[25:])); err != nil {
 				return err
 			}
-			if lastRTT != 0 {
-				jitter = (jitter*3 + (lastRTT - rtt).Abs()) / 4
-			}
-			lastRTT = rtt
-			sample := quality.observe(time.Now(), rtt, jitter)
-			quality = sample
-			l.stats.quality.Store(&sample)
-			l.stats.jitter.Store(int64(jitter))
 			l.stats.rtt.Store(int64(rtt))
+			b.setGapWait()
+			// The quality estimate is defined for one sample per second.
+			if now := time.Now(); now.Sub(sampled) >= 900*time.Millisecond {
+				if lastRTT != 0 {
+					jitter = (jitter*3 + (lastRTT - rtt).Abs()) / 4
+				}
+				lastRTT, sampled = rtt, now
+				sample := quality.observe(now, rtt, jitter)
+				quality = sample
+				l.stats.quality.Store(&sample)
+				l.stats.jitter.Store(int64(jitter))
+			}
 			l.stats.mptcp.Store(payload[8] == 1)
 			l.stats.drops.Add(order.Uint64(payload[9:]))
 			if !l.stats.online.Swap(true) {
@@ -564,6 +730,9 @@ func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *he
 		return err
 	}
 	l := &lane{conn: conn, legacy: legacy, stats: stats, queue: make(chan *packetFrame, 512), receipt: make(chan struct{}, 1)}
+	if sc, ok := conn.NetConn().(syscall.Conn); ok {
+		l.sys, _ = sc.SyscallConn()
+	}
 	b.attach(id, peer, l)
 	defer b.detach(id, l)
 	session, cancel := context.WithCancel(ctx)

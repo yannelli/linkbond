@@ -14,11 +14,25 @@ const priorityHelp = {
 const vpnFallbacks = { wan: 'Use normal WAN', block: 'Block selected VPNs' }
 const vpnSaveError = 'VPN settings were not saved. Update LinkBond on the router and reload this page.'
 const socksSaveError = 'Auto SOCKS settings were not saved. Update LinkBond on the router and reload this page.'
+const clientsSaveError = 'Device settings were not saved. Update LinkBond on the router and reload this page.'
+const maxClients = 64
 const savedNotice = 'Settings saved.'
 const linkNames = Object.assign(Object.create(null), { wan: 'WAN', secondwan: 'Second WAN', wwan: 'Wi-Fi repeater', tethering: 'Tethering' })
 const linkName = name => linkNames[name] || name
 const online = ['single', 'redundant', 'bonded']
 const colors = { rx: '#4871ed', tx: '#dc781a', good: '#0b9974', waiting: '#be801b', bad: '#d34350' }
+const ranges = { minute: 'Minute', hour: 'Hour', day: 'Day', week: '7 days' }
+const rangeTitles = { hour: 'the last hour', day: 'the last day', week: 'the last 7 days' }
+const seriesChoices = { rtt: 'Latency', jitter: 'Jitter', mos: 'Voice quality', late: 'Late heartbeats', traffic: 'Throughput' }
+const historyError = 'Could not load connection history. Update LinkBond on the router if this continues.'
+const lineColors = ['#7b4fd8', '#0f8a8f', '#c2408a', '#6b7a1f', '#a0522d', '#5f6f86', '#4871ed', '#dc781a']
+const lineDashes = [null, '6 4', '2 3', '9 3 2 3']
+const laneStates = { online: ['Online', colors.good], degraded: ['Degraded', colors.waiting], offline: ['Offline', colors.bad] }
+const events = {
+  up: ['▲', 'up', colors.good], down: ['▼', 'down', colors.bad], reconnect: ['↻', 'reconnected', colors.waiting],
+  start: ['●', 'LinkBond started'], mode: ['◆', 'Mode changed'], server: ['■', 'Server changed']
+}
+const tunnelStates = { bonded: 'Bonded', redundant: 'Redundant', single: 'One link', waiting: 'Waiting for a WAN', off: 'Off or paused' }
 const icons = {
   wan: 'M3 5h18v13h-6v2H9v-2H3z M7 6v4m3-4v4m4-4v4m3-4v4',
   tethering: 'M6 4q0-2 2-2h8q2 0 2 2v16q0 2-2 2H8q-2 0-2-2z M11 18h2',
@@ -95,6 +109,30 @@ const css = `
 .lb .lb-plot { display:grid; grid-template-columns:auto minmax(0,1fr); gap:0 12px; font-size:12px; color:var(--lb-muted) }
 .lb .lb-plot svg { width:100%; height:136px; margin:9px 0; overflow:visible; display:block; cursor:crosshair; touch-action:pan-y }
 .lb .lb-plot .lb-header { grid-column:2; gap:2px 8px }
+.lb .lb-range { display:flex; width:fit-content; max-width:100%; margin-bottom:12px; border:1px solid var(--divider); border-radius:6px; overflow:hidden }
+.lb .lb-range button { flex:1; font:inherit; font-size:13px; color:inherit; background:none; border:0; padding:4px 14px; min-height:34px; cursor:pointer; white-space:nowrap }
+.lb .lb-range button + button { border-inline-start:1px solid var(--divider) }
+.lb .lb-range button:hover { color:var(--text-title); background:rgba(103,126,180,.1) }
+.lb .lb-range [aria-pressed=true], .lb .lb-range [aria-pressed=true]:hover { background:#315ac9; color:white; font-weight:600 }
+.lb .lb-card .lb-range button:focus-visible { outline-offset:-3px }
+.lb .lb-history > .lb-header { align-items:flex-end; margin-bottom:4px }
+.lb .lb-history .lb-field { flex:0 1 190px }
+.lb .lb-legend { display:flex; flex-wrap:wrap; gap:2px 14px; font-size:12px; color:var(--lb-muted) }
+.lb .lb-legend svg, .lb .lb-plot .lb-legend svg { display:inline; width:20px; height:10px; margin:0 5px 0 0; vertical-align:-1px; overflow:visible; cursor:auto }
+.lb .lb-legend b { font-weight:400; margin-right:4px }
+.lb .lb-yaxis { display:flex; flex-direction:column; justify-content:space-between; text-align:right; height:154px }
+.lb .lb-axis, .lb .lb-marks { position:relative; height:18px; line-height:18px; white-space:nowrap }
+.lb .lb-axis span, .lb .lb-marks span { position:absolute; transform:translateX(-50%) }
+.lb .lb-axis .lb-first { transform:none }
+.lb .lb-axis .lb-last { transform:translateX(-100%) }
+.lb .lb-marks { margin-top:4px; font-size:10px }
+.lb .lb-lane { margin-top:8px }
+.lb .lb-lane .lb-header { justify-content:flex-start; gap:0 8px; font-size:13px }
+.lb .lb-lane strong { color:var(--text-title); font-weight:600 }
+.lb .lb-plot svg.lb-bar { height:18px; margin:2px 0 0 }
+.lb .lb-readout { grid-column:2; margin-top:12px; font-size:13px; color:var(--text-regular) }
+.lb .lb-readout > div + div { margin-top:4px }
+.lb .lb-readout strong { color:var(--text-title); font-weight:600 }
 .lb .lb-button { min-height:38px; margin:0 }
 .lb .lb-field { min-width:0 }
 .lb .lb-field label { display:block; margin:0 0 6px; font-weight:600; color:inherit }
@@ -138,6 +176,12 @@ const css = `
   .lb .lb-link .lb-stats .lb-muted { font-size:12px }
   .lb .lb-stat { font-size:13px }
   .lb .lb-plot svg { height:108px }
+  .lb .lb-yaxis { height:126px }
+  .lb .lb-axis .lb-minor { display:none }
+  .lb .lb-readout, .lb .lb-history .lb-legend { grid-column:1/-1 }
+  .lb .lb-range button { min-height:44px; padding-inline:6px }
+  .lb .lb-range { width:100% }
+  .lb .lb-history .lb-field { flex-basis:100% }
   .lb .lb-empty { height:144px }
   .lb .lb-button, .lb .lb-field .el-input__inner, .lb .lb-socks, .lb .lb-vpns .lb-header { min-height:44px }
   .lb .lb-field .el-input__inner { font-size:16px }
@@ -157,9 +201,53 @@ const css = `
 }
 `
 
+// The router encodes an empty list as an object.
+const entriesOf = value => Array.isArray(value) ? value : value && typeof value === 'object' ? [] : null
+const supportsClients = config => entriesOf(config.clients) !== null
+
+// Routers without the list send one address in client.
+function savedClients(config) {
+  return entriesOf(config.clients) || config.client.split(' ').filter(Boolean)
+}
+
 function saved(config) {
-  const { client, mode, profile } = config
-  return { single: !!client, client, mode, profile, priorityChanges: null, socksChanges: null, vpnChanges: null }
+  const { mode, profile } = config
+  const clients = savedClients(config).join(' ')
+  return { scoped: !!clients, clients, mode, profile, priorityChanges: null, socksChanges: null, vpnChanges: null }
+}
+
+const clientList = settings => settings.clients ? settings.clients.split(' ') : []
+
+function ipv4(text) {
+  const parts = text.split('.')
+  if (parts.length !== 4 || !parts.every(part => /^(0|[1-9][0-9]{0,2})$/.test(part) && +part < 256)) return null
+  return parts.reduce((value, part) => value * 256 + +part, 0)
+}
+
+function clientRange(entry) {
+  const [address, bits, extra] = entry.split('/')
+  const first = ipv4(address)
+  const prefix = bits === undefined ? 32 : /^[1-9][0-9]?$/.test(bits) ? +bits : 0
+  if (first === null || extra !== undefined || !prefix || prefix > 32) return null
+  const size = 2 ** (32 - prefix)
+  const network = [24, 16, 8, 0].map(shift => Math.floor((first - first % size) / 2 ** shift) % 256).join('.') + '/' + prefix
+  return { entry: prefix === 32 ? address : entry, first, last: first + size - 1, network, aligned: first % size === 0 }
+}
+
+function newClient(text, clients, networks) {
+  const range = clientRange(text)
+  if (!range) return { error: 'Enter an IPv4 address or a network such as 192.168.8.64/26.' }
+  if (!range.aligned) return { error: text + ' is not a network address. Use ' + range.network + '.' }
+  const lans = networks.map(clientRange).filter(Boolean)
+  const host = range.first === range.last
+  if (lans.length && !lans.some(lan => range.first >= lan.first && range.last <= lan.last &&
+      !(host && (range.first === lan.first || range.first === lan.last)))) {
+    return { error: range.entry + ' is not a device or network on the main LAN.' }
+  }
+  const other = clients.map(clientRange).find(r => r && r.first <= range.last && range.first <= r.last)
+  if (other) return { error: other.entry === range.entry ? range.entry + ' is already selected.' : range.entry + ' overlaps ' + other.entry + '.' }
+  if (clients.length >= maxClients) return { error: 'Choose up to ' + maxClients + ' devices and networks.' }
+  return { entry: range.entry }
 }
 
 function supportsSocks(config) {
@@ -208,6 +296,12 @@ function format(value, units) {
 }
 const rate = bytes => format(bytes * 8, ['bps', 'Kbps', 'Mbps', 'Gbps'])
 const total = bytes => format(bytes, ['B', 'KB', 'MB', 'GB', 'TB'])
+const list = value => Array.isArray(value) ? value : []
+const number = value => typeof value === 'number' && isFinite(value) ? value : null
+const ms = value => (value < 10 ? Number(value.toFixed(1)) : Math.round(value)) + ' ms'
+const clock = (time, seconds) => new Date(time * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: seconds ? '2-digit' : undefined })
+const weekday = time => new Date(time * 1000).toLocaleDateString([], { weekday: 'short', day: 'numeric' })
+const dropouts = count => count === 1 ? '1 dropout' : count + ' dropouts'
 const muted = (h, text) => h('span', { class: 'lb-muted' }, text)
 const dot = (h, color) => h('span', { class: 'lb-dot', style: { background: color } })
 
@@ -262,6 +356,68 @@ function speedTable(h, rows, paths) {
   ])
 }
 
+function timeSpan(seconds) {
+  const s = Math.round(seconds), minutes = Math.floor(s / 60) % 60
+  if (s < 60) return s + ' s'
+  if (s < 3600) return minutes + ' min' + (s % 60 ? ' ' + s % 60 + ' s' : '')
+  return Math.floor(s / 3600) + ' h' + (minutes ? ' ' + minutes + ' min' : '')
+}
+
+function niceMax(value) {
+  const step = 10 ** Math.floor(Math.log10(value))
+  return Math.ceil(value / step) * step
+}
+
+function linePath(points) {
+  return points.map((p, i) => {
+    if (!p) return ''
+    const joined = i > 0 && points[i - 1]
+    return (joined ? 'L' : 'M') + p.join(',') + (joined || points[i + 1] ? '' : 'h0')
+  }).join('')
+}
+
+function bandPath(tops, bottoms) {
+  let d = ''
+  tops.forEach((top, i) => {
+    if (!top || (i > 0 && tops[i - 1])) return
+    let j = i
+    while (tops[j + 1]) j++
+    if (j > i) d += 'M' + [...tops.slice(i, j + 1), ...bottoms.slice(i, j + 1).reverse()].map(p => p.join(',')).join('L') + 'Z'
+  })
+  return d
+}
+
+function historySeries(key, data, paths) {
+  if (key === 'traffic') {
+    const time = data.tunnel.time && typeof data.tunnel.time === 'object' ? Object.values(data.tunnel.time) : []
+    const seconds = i => time.reduce((sum, values) => sum + (number(list(values)[i]) || 0), 0)
+    return [['rx', 'Download', 'peakRx', null], ['tx', 'Upload', 'peakTx', '5 4']].map(([field, name, peak, dash]) => {
+      const value = i => seconds(i) > 0 ? (number(list(data.tunnel[field])[i]) || 0) / seconds(i) : null
+      return { name, color: colors[field], dash, value, low: value, high: i => seconds(i) > 0 ? number(list(data.tunnel[peak])[i]) : null }
+    })
+  }
+  const [field, low, high] = { rtt: ['rtt', 'rtt', 'rttMax'], jitter: ['jitter', 'jitter', 'jitterMax'],
+    mos: ['mos', 'mosMin', 'mos'], late: ['late'] }[key]
+  const read = (p, name) => i => number(list(p[name])[i])
+  return paths.map((p, index) => ({
+    name: linkName(p.name), color: lineColors[index % lineColors.length], dash: lineDashes[index % lineDashes.length],
+    value: read(p, field), low: low && read(p, low), high: high && read(p, high)
+  }))
+}
+
+function timeTicks(range, from, end) {
+  const minutes = { hour: 10, day: 240, week: 1440 }[range]
+  const date = new Date(from * 1000)
+  date.setHours(0, Math.ceil((date.getHours() * 60 + date.getMinutes() + date.getSeconds() / 60) / minutes) * minutes, 0, 0)
+  const ticks = []
+  while (date.getTime() <= end * 1000) {
+    ticks.push(date.getTime() / 1000)
+    if (range === 'week') date.setDate(date.getDate() + 1)
+    else date.setMinutes(date.getMinutes() + minutes)
+  }
+  return ticks
+}
+
 function button(h, label, click, disabled, primary, loading, attrs) {
   return h('gl-button', {
     key: label, class: 'lb-button', attrs, props: { type: primary ? 'primary' : 'default', disabled, loading }, on: { click }
@@ -304,7 +460,8 @@ module.exports = {
     return {
       config: null, unavailable: false, draft: null, pending: '', notice: '', result: '', tab: 'general',
       adding: false, setup: false, waiting: '', history: [], hover: null, timer: null, generation: 0,
-      speedOpen: false, speedDevice: '', speed: null
+      speedOpen: false, speedDevice: '', speed: null, clientError: '',
+      range: 'minute', series: 'rtt', stored: null, storedError: '', storedAt: 0, storedToken: 0, storedHover: null
     }
   },
   mounted() {
@@ -384,6 +541,7 @@ module.exports = {
         if (config.enabled || config.setupError) this.adding = false
         this.config = config
         this.unavailable = false
+        if (this.range !== 'minute' && config.enabled && s.since && Date.now() - this.storedAt >= 30000) this.loadStored()
       } catch {
         if (generation !== this.generation) return
         this.invalidateResult()
@@ -392,12 +550,40 @@ module.exports = {
       }
       this.timer = setTimeout(this.refresh, 2000)
     },
+    chooseRange(range) {
+      if (range === this.range) return
+      this.range = range
+      this.storedHover = null
+      this.storedError = ''
+      this.storedToken++
+      this.loadStored()
+    },
+    async loadStored() {
+      const range = this.range
+      if (range === 'minute') return
+      const token = ++this.storedToken
+      this.storedAt = Date.now()
+      try {
+        const result = await this.request('history', { range })
+        if (token !== this.storedToken) return
+        if (result && result.range === range && number(result.start) !== null && number(result.width) > 0 &&
+            result.tunnel && Array.isArray(result.tunnel.rx)) {
+          this.stored = result
+          this.storedError = ''
+        } else {
+          this.storedError = result && typeof result.error === 'string' ? result.error : historyError
+        }
+      } catch {
+        if (token === this.storedToken) this.storedError = historyError
+      }
+    },
     edit(changes) {
       const current = saved(this.config)
       const draft = { ...current, ...this.draft, ...changes }
-      this.draft = draft.manual || Object.keys(current).some(key => current[key] !== draft[key]) ? draft : null
+      this.draft = draft.entry || Object.keys(current).some(key => current[key] !== draft[key]) ? draft : null
       this.notice = ''
       this.result = ''
+      this.clientError = ''
     },
     async pair() {
       if (this.unavailable || this.pending || this.waiting || this.config.enabled || this.config.setupError) return
@@ -448,10 +634,25 @@ module.exports = {
         }
       }
     },
+    addClient(settings) {
+      const result = newClient((settings.entry || '').trim(), clientList(settings), this.config.networks || [])
+      this.tab = 'general'
+      this.focus('client-entry')
+      if (result.error) {
+        this.clientError = result.error
+        return false
+      }
+      this.edit({ clients: [...clientList(settings), result.entry].join(' '), entry: '' })
+      return true
+    },
     async submit(action, enabled, settings) {
       if (!this.config || this.unavailable || this.pending) return
       const testing = action === 'test'
-      const client = settings.single ? settings.client.trim() : ''
+      if (!testing && settings.scoped && settings.entry && settings.entry.trim()) {
+        if (!this.addClient(settings)) return
+        settings = this.draft
+      }
+      const clients = settings.scoped ? clientList(settings) : []
       if (settings.vpnChanges && !supportsVPN(this.config)) {
         this.notice = vpnSaveError
         return
@@ -460,14 +661,19 @@ module.exports = {
         this.notice = socksSaveError
         return
       }
-      const changes = { enabled, client, mode: settings.mode, ...settings.vpnChanges }
+      if (!supportsClients(this.config) && (clients.length > 1 || clients.some(entry => entry.includes('/')))) {
+        this.notice = clientsSaveError
+        return
+      }
+      const changes = { enabled, client: clients.join(' '), mode: settings.mode, ...settings.vpnChanges }
+      if (supportsClients(this.config)) changes.clients = clients
       if (action === 'apply' || enabled) changes.profile = settings.profile
       if (settings.priorityChanges) changes.priorities = editedLinks(this.config.priorities, settings.priorityChanges, 'primary')
       if (settings.socksChanges) changes.socksLinks = editedLinks(this.config.socksLinks, settings.socksChanges, false)
-      if (!testing && settings.single && !client) {
+      if (!testing && settings.scoped && !clients.length) {
         this.tab = 'general'
-        this.notice = 'Choose a device or enter its IPv4 address.'
-        this.focus(this.$refs.address ? 'address' : 'linkbond-device')
+        this.notice = 'Choose a device or add an IPv4 address or network.'
+        this.focus('client-entry')
         return
       }
       if (!testing) this.stopPolling()
@@ -481,6 +687,8 @@ module.exports = {
         if (testing) {
           this.result = (result.ok ? 'Test passed. ' : 'Test failed. ') + result.message
           if (result.ok) this.setup = false
+        } else if (result.ok && changes.clients && (entriesOf(result.clients) || [null]).join(' ') !== changes.client) {
+          this.notice = clientsSaveError
         } else if (result.ok && changes.socksLinks && !sameLinks(changes.socksLinks, result.socksLinks)) {
           this.notice = socksSaveError
         } else if (result.ok && settings.vpnChanges && Object.keys(settings.vpnChanges).some(key => result[key] !== changes[key])) {
@@ -716,6 +924,77 @@ module.exports = {
         ])
       ])
     },
+    clientFields(h, settings, disabled) {
+      const devices = Array.isArray(this.config.devices) ? this.config.devices : []
+      const networks = Array.isArray(this.config.networks) ? this.config.networks : []
+      const list = clientList(settings)
+      const ranges = list.map(clientRange).filter(Boolean)
+      const known = new Set(devices.map(device => device.ip))
+      const others = list.filter(entry => !known.has(entry))
+      const set = clients => this.edit({ clients: clients.join(' ') })
+      const check = (ip, checked) => {
+        if (!checked) return set(list.filter(entry => entry !== ip))
+        const result = newClient(ip, list, [])
+        if (result.error) this.clientError = result.error
+        else set([...list, ip])
+      }
+      const device = ({ ip, name, mac }) => {
+        const value = ipv4(ip)
+        const network = ranges.find(r => r.first < r.last && r.first <= value && value <= r.last)
+        const id = 'linkbond-client-' + ip
+        return h('label', { key: id, class: 'lb-socks' }, [
+          h('input', {
+            attrs: { type: 'checkbox', id, disabled: disabled || !!network },
+            domProps: { checked: !!network || list.includes(ip) }, on: { change: event => check(ip, event.target.checked) }
+          }),
+          h('span', [name || 'Unnamed device', h('div', { class: 'lb-muted' },
+            network ? ip + ' · in ' + network.entry : name ? ip : ip + ' · ' + mac)])
+        ])
+      }
+      const remove = entry => {
+        set(list.filter(item => item !== entry))
+        this.focus('client-entry')
+      }
+      const describedBy = ['linkbond-client-entry-note', this.clientError ? 'linkbond-client-entry-error' : ''].join(' ').trim()
+      return h('div', { class: 'lb-split lb-gap' }, [
+        h('div', { attrs: { role: 'group', 'aria-labelledby': 'linkbond-client-devices' } }, [
+          h('strong', { attrs: { id: 'linkbond-client-devices' } }, 'Devices on the main LAN'),
+          devices.length ? h('div', { class: 'lb-grid' }, devices.map(device)) :
+            h('div', { class: 'lb-note' }, 'No devices have a DHCP lease right now. Add their addresses instead.')
+        ]),
+        h('div', [
+          h('div', { class: 'lb-field' }, [
+            h('label', { attrs: { for: 'linkbond-client-entry' } }, 'Add an IPv4 address or network'),
+            h('div', { class: 'lb-row' }, [
+              h('div', { class: 'el-input', style: { flex: '1 1 180px' } }, [h('input', {
+                class: 'el-input__inner', ref: 'client-entry',
+                attrs: { id: 'linkbond-client-entry', disabled, inputmode: 'decimal', autocomplete: 'off', spellcheck: false,
+                  placeholder: '192.168.8.20 or 192.168.8.64/26', 'aria-invalid': String(!!this.clientError), 'aria-describedby': describedBy },
+                domProps: { value: settings.entry || '' },
+                on: { input: event => this.edit({ entry: event.target.value }), keydown: event => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    this.addClient(settings)
+                  }
+                } }
+              })]),
+              button(h, 'Add', () => this.addClient(settings), disabled)
+            ]),
+            h('div', { class: 'lb-note', attrs: { id: 'linkbond-client-entry-note' } },
+              (networks.length ? 'Use addresses in ' + networks.join(', ') + '. ' : '') +
+              'Reserve each device’s address in LAN settings so its rule stays with it.'),
+            h('div', { class: { 'lb-alert': !!this.clientError }, attrs: { id: 'linkbond-client-entry-error', role: 'alert' } }, this.clientError)
+          ]),
+          others.length ? h('div', { class: 'lb-gap', attrs: { role: 'group', 'aria-labelledby': 'linkbond-client-others' } }, [
+            h('strong', { attrs: { id: 'linkbond-client-others' } }, 'Other selected addresses'),
+            ...others.map(entry => h('div', { key: entry, class: 'lb-header' }, [
+              h('span', [entry, entry.includes('/') ? null : muted(h, ' · No current lease')]),
+              button(h, 'Remove', () => remove(entry), disabled, false, false, { 'aria-label': 'Remove ' + entry })
+            ]))
+          ]) : null
+        ])
+      ])
+    },
     settingsTabs(h, general, links, vpn) {
       const tabs = [
         { id: 'general', title: 'General', content: general },
@@ -746,13 +1025,9 @@ module.exports = {
       ]
     },
     settingsForm(h, settings, servers, selected, heading) {
-      const { enabled, paired, devices, profile } = this.config
+      const { enabled, paired, profile } = this.config
       const busy = !!this.pending
       const start = this.setup && !enabled
-      const list = Array.isArray(devices) ? devices : []
-      const choices = {}
-      for (const device of list) choices[device.ip] = device.name ? device.name + ' · ' + device.ip : device.ip
-      const manual = settings.manual || !list.length || (settings.client && !choices[settings.client])
       const switching = enabled && settings.profile !== profile
       const help = enabled && !switching && paired ? 'Turn off LinkBond to add a server.' : null
       const title = start ? heading('Choose how to connect') : h('h2', { class: 'lb-title' }, 'Connection settings')
@@ -766,19 +1041,18 @@ module.exports = {
           select(h, 'linkbond-server', 'Server', selected ? settings.profile : '',
             selected ? servers : { '': 'Choose a server', ...servers }, profile => this.edit({ profile }), busy, help),
           select(h, 'linkbond-mode', 'Bonding mode', settings.mode, modes, mode => this.edit({ mode }), busy, modeHelp[settings.mode]),
-          select(h, 'linkbond-scope', 'Devices', settings.single ? 'one' : 'all', { all: 'All main LAN devices', one: 'One main LAN device' },
-            value => this.edit({ single: value === 'one', client: '', manual: false }), busy, 'Route public IPv4 traffic from these devices through LinkBond.')
+          h('div', { key: 'linkbond-scope', attrs: { role: 'radiogroup', 'aria-labelledby': 'linkbond-scope', 'aria-describedby': 'linkbond-scope-note' } }, [
+            h('div', { class: 'lb-field' }, [h('label', { attrs: { id: 'linkbond-scope' } }, 'Devices')]),
+            ...Object.entries({ all: 'All main LAN devices', selected: 'Selected devices and networks' }).map(([value, text]) =>
+              h('label', { key: value, class: 'lb-socks' }, [h('input', {
+                attrs: { type: 'radio', name: 'linkbond-scope', id: 'linkbond-scope-' + value, disabled: busy },
+                domProps: { checked: settings.scoped === (value === 'selected') },
+                on: { change: () => this.edit({ scoped: value === 'selected', entry: '' }) }
+              }), text])),
+            h('div', { class: 'lb-note', attrs: { id: 'linkbond-scope-note' } }, 'Route public IPv4 traffic from these devices through LinkBond.')
+          ])
         ]),
-        settings.single ? h('div', { class: 'lb-grid lb-gap' }, [
-          list.length ? select(h, 'linkbond-device', 'Device', manual ? 'manual' : settings.client,
-            { '': 'Choose a device', ...choices, manual: 'Enter an address manually' },
-            client => this.edit({ client: client === 'manual' ? '' : client, manual: client === 'manual' }), busy) : null,
-          manual ? field(h, 'linkbond-address', 'Device IPv4 address', h('input', {
-            class: 'el-input__inner', ref: 'address', attrs: { id: 'linkbond-address', disabled: busy, inputmode: 'decimal', autocomplete: 'off' },
-            domProps: { value: settings.client }, on: { input: event => this.edit({ client: event.target.value, manual: true }) }
-          })) : null,
-          h('div', { class: 'lb-note', style: { alignSelf: 'center' } }, 'Reserve the device’s IPv4 address in LAN settings so this rule stays with it.')
-        ]) : null
+        settings.scoped ? this.clientFields(h, settings, busy) : null
       ])
       return h('div', [
         h('div', { class: 'lb-header' }, [title, paired === true && !start && !this.waiting && !enabled ?
@@ -861,6 +1135,168 @@ module.exports = {
           : ['60s ago', '30s ago', 'Now']).map(label => h('span', label)))
       ])
     },
+    rangeButtons(h) {
+      return h('div', { class: 'lb-range', attrs: { role: 'group', 'aria-label': 'Chart range' } }, Object.entries(ranges).map(([id, label]) =>
+        h('button', { key: id, attrs: { type: 'button', 'aria-pressed': String(id === this.range) }, on: { click: () => this.chooseRange(id) } }, label)))
+    },
+    storedGraph(h) {
+      const data = this.stored && this.stored.range === this.range ? this.stored : null
+      const message = text => h('div', { class: 'lb-empty', attrs: { role: 'status' } }, text)
+      if (!data) return message(this.storedError || 'Loading connection history…')
+      const { start, width, tunnel } = data
+      const n = list(tunnel.rx).length
+      const end = number(data.now) || number(data.updated) || start + n * width
+      const span = n * width, from = end - span
+      const X = time => Math.min(600, Math.max(0, (time - from) * 600 / span))
+      const center = i => X(start + (i + 0.5) * width).toFixed(1)
+      const shown = [...Array(n).keys()].filter(i => start + (i + 0.5) * width >= from && start + i * width <= end)
+      const live = list(this.config.status.paths).map(p => p.name)
+      const rank = p => live.includes(p.name) ? live.indexOf(p.name) : live.length
+      const paths = list(data.paths).filter(p => p && typeof p.name === 'string').sort((a, b) => rank(a) - rank(b) || (a.name < b.name ? -1 : 1))
+      const seconds = (p, key, i) => number(list(p[key])[i]) || 0
+      if (!shown.some(i => paths.some(p => Object.keys(laneStates).some(key => seconds(p, key, i) > 0)))) return message(this.storedError || 'Collecting connection history…')
+      const index = shown.find(i => start + i * width === this.storedHover)
+      const selected = index !== undefined
+
+      const key = this.series
+      const series = historySeries(key, data, paths)
+      const format = { rtt: ms, jitter: ms, mos: v => v.toFixed(2), late: v => Number(v.toFixed(1)) + '%', traffic: rate }[key]
+      // Throughput keeps its peaks in scale. Delay peaks above the averages run off the top.
+      const values = shown.flatMap(i => series.flatMap(s => [s.value(i), key === 'traffic' && s.high(i)])).filter(v => typeof v === 'number')
+      const [low, high] = key === 'mos' ? [1, 4.5] : key === 'traffic' ? [0, niceMax(Math.max(1000, ...values.map(v => 8 * v))) / 8]
+        : [0, niceMax(Math.max(key === 'rtt' ? 10 : 5, ...values.map(v => 1.25 * v)))]
+      const Y = v => (100 - 100 * (Math.min(high, Math.max(low, v)) - low) / (high - low)).toFixed(2)
+      const point = (read, i) => {
+        const v = read && read(i)
+        return typeof v === 'number' ? [center(i), Y(v)] : null
+      }
+      const lines = series.flatMap(s => [
+        s.low && s.high ? h('path', { attrs: {
+          d: bandPath(shown.map(i => s.low(i) === null ? null : point(s.high, i)), shown.map(i => point(s.low, i))),
+          fill: s.color, 'fill-opacity': 0.1
+        } }) : null,
+        h('path', { class: 'lb-line', attrs: {
+          d: linePath(shown.map(i => point(s.value, i))), fill: 'none', stroke: s.color, 'stroke-width': 2, 'stroke-dasharray': s.dash,
+          'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke'
+        } })
+      ])
+      const cursor = height => selected ? h('path', { attrs: {
+        d: 'M' + center(index) + ' 0v' + height, stroke: 'currentColor', 'vector-effect': 'non-scaling-stroke'
+      } }) : null
+      const rect = (x, y, w, height, fill) => h('rect', { attrs: { x, y, width: w, height, fill, 'shape-rendering': 'crispEdges' } })
+      const rail = width => rect(0, 7, width, 3, colors.good)
+      const swatch = shapes => h('svg', { attrs: { viewBox: '0 0 20 10', 'aria-hidden': true } }, shapes)
+      const samples = {
+        online: () => [rail(20)], degraded: () => [rail(20), rect(0, 3, 20, 4, colors.waiting)], offline: () => [rect(0, 0, 20, 5, colors.bad)],
+        none: () => [rect(0, 9, 20, 1, 'var(--divider)')]
+      }
+
+      const marks = list(data.events).filter(e => e && events[e.kind] && number(e.at) !== null && e.at >= from && e.at <= end)
+      const describe = e => e.link ? linkName(e.link) + ' ' + events[e.kind][1] : events[e.kind][1] + (e.kind === 'mode' && tunnelStates[e.state] ? ': ' + tunnelStates[e.state] : '')
+      // Position shows the state without color: online along the bottom, degraded above it and
+      // offline from the top. Heights grow with the square root of the share so short dropouts stay visible.
+      const lane = p => {
+        const shapes = []
+        let base = null
+        for (const i of shown) {
+          const x0 = X(start + i * width), x1 = X(start + (i + 1) * width)
+          const degraded = seconds(p, 'degraded', i), offline = seconds(p, 'offline', i)
+          const up = seconds(p, 'online', i) + degraded, total = up + offline
+          if (up && base && base.end === i) Object.assign(base, { x1, end: i + 1 })
+          else if (up) shapes.push(base = { x0, x1, end: i + 1, y: 7, color: colors.good })
+          if (degraded) shapes.push({ x0, x1, y: 5.5 - 3.5 * Math.sqrt(degraded / total), color: colors.waiting, bottom: 7 })
+          if (offline) shapes.push({ x0, x1, y: 0, color: colors.bad, bottom: 2 + 4.5 * Math.sqrt(offline / total) })
+        }
+        const sum = field => shown.reduce((total, i) => total + seconds(p, field, i), 0)
+        const up = sum('online') + sum('degraded'), covered = up + sum('offline')
+        const share = value => Math.floor(1000 * value / covered) / 10 + '%'
+        const summary = [share(up) + ' online', sum('degraded') ? share(sum('degraded')) + ' degraded' : '', dropouts(sum('downs'))]
+        return h('div', { key: p.name, class: 'lb-lane' }, [
+          h('div', { class: 'lb-header' }, [h('strong', linkName(p.name)), muted(h, covered ? summary.filter(Boolean).join(' · ') : 'No data')]),
+          h('svg', { class: 'lb-bar', attrs: { viewBox: '0 0 600 10', preserveAspectRatio: 'none', 'aria-hidden': true } }, [
+            rect(0, 9, 600, 1, 'var(--divider)'),
+            ...shapes.map(s => rect(s.x0.toFixed(1), s.y.toFixed(2), (s.x1 - s.x0).toFixed(1), ((s.bottom || 10) - s.y).toFixed(2), s.color)),
+            cursor(10)
+          ])
+        ])
+      }
+      const readout = i => {
+        const t0 = start + i * width
+        const time = tunnel.time && typeof tunnel.time === 'object' ? tunnel.time : {}
+        const modes = Object.keys(tunnelStates).map(mode => [mode, number(list(time[mode])[i]) || 0]).filter(([, s]) => s > 0)
+        const active = modes.reduce((total, [, s]) => total + s, 0)
+        const traffic = active ? '↓ ' + rate((number(tunnel.rx[i]) || 0) / active) + ' ↑ ' + rate((number(list(tunnel.tx)[i]) || 0) / active) : ''
+        const hour = this.range === 'hour'
+        const lines = [['', (hour ? '' : weekday(t0) + ' ') + clock(t0, hour) + '–' + clock(t0 + width, hour)],
+          ['LinkBond', [modes.sort((a, b) => b[1] - a[1]).map(([mode, s]) => tunnelStates[mode] + ' ' + timeSpan(s)).join(', ') || 'No data', traffic]]]
+        for (const p of paths) {
+          const parts = Object.keys(laneStates).filter(k => seconds(p, k, i) > 0).map(k => laneStates[k][0] + ' ' + timeSpan(seconds(p, k, i)))
+          const rtt = number(list(p.rtt)[i]), mos = number(list(p.mos)[i]), late = number(list(p.late)[i])
+          lines.push([linkName(p.name), parts.length ? [parts.join(', ') + (seconds(p, 'downs', i) ? ', ' + dropouts(seconds(p, 'downs', i)) : ''),
+            rtt === null ? '' : ms(rtt) + ' average (' + ms(number(list(p.rttMin)[i]) || rtt).replace(' ms', '') + '–' + ms(number(list(p.rttMax)[i]) || rtt) + ')',
+            mos === null ? '' : 'Quality ' + mos.toFixed(2), late === null ? '' : 'Late ' + Number(late.toFixed(1)) + '%'] : ['No data']])
+        }
+        const found = marks.filter(e => e.at >= t0 && e.at < t0 + width)
+        if (found.length) lines.push(['Events', [found.map(e => clock(e.at, true) + ' ' + describe(e)).join(', ')]])
+        return lines.map(([title, parts]) => [title, [].concat(parts).filter(Boolean).join(' · ')])
+      }
+      const pick = event => {
+        const box = event.currentTarget.getBoundingClientRect()
+        const i = Math.floor((from + (event.clientX - box.left) * span / box.width - start) / width)
+        this.storedHover = shown.includes(i) ? start + i * width : null
+      }
+      const keydown = event => {
+        const last = shown.length - 1
+        const current = selected ? shown.indexOf(index) : last
+        const target = { ArrowLeft: current - 1, ArrowDown: current - 1, ArrowRight: current + 1, ArrowUp: current + 1, Home: 0, End: last }[event.key]
+        if (typeof target === 'number') {
+          event.preventDefault()
+          this.storedHover = start + shown[Math.max(0, Math.min(last, target))] * width
+        }
+      }
+      const ticks = timeTicks(this.range, from, end)
+      const details = readout(selected ? index : shown[shown.length - 1])
+      const kinds = Object.keys(events).filter(kind => marks.some(e => e.kind === kind))
+
+      return h('div', { class: 'lb-history' }, [
+        h('div', { class: 'lb-header' }, [
+          select(h, 'linkbond-series', 'Show', key, seriesChoices, value => { this.series = value }),
+          h('div', { class: 'lb-legend' }, series.map(s => h('span', { key: s.name }, [swatch([h('path', { attrs: {
+            d: 'M0 5H20', stroke: s.color, 'stroke-width': 2, 'stroke-dasharray': s.dash
+          } })]), s.name])))
+        ]),
+        h('div', { class: 'lb-plot' }, [
+          h('div', { class: 'lb-yaxis', attrs: { 'aria-hidden': true } }, [high, (high + low) / 2, low].map(v => h('span', format(v)))),
+          h('div', {
+            attrs: { role: 'slider', tabindex: 0, 'aria-label': seriesChoices[key] + ' and link states for ' + rangeTitles[this.range],
+              'aria-valuemin': 0, 'aria-valuemax': shown.length - 1, 'aria-valuenow': selected ? shown.indexOf(index) : shown.length - 1,
+              'aria-valuetext': details.map(([title, text]) => (title ? title + ': ' : '') + text).join('. ') },
+            on: { keydown, pointermove: pick, pointerdown: pick, blur: () => { this.storedHover = null },
+              pointerleave: event => { if (event.pointerType !== 'touch') this.storedHover = null } }
+          }, [
+            h('svg', { attrs: { viewBox: '0 0 600 100', preserveAspectRatio: 'none', 'aria-hidden': true } }, [
+              h('path', { attrs: { d: 'M0 0H600 M0 50H600 M0 100H600', stroke: 'var(--divider)', 'stroke-width': 1, 'vector-effect': 'non-scaling-stroke' } }),
+              ...lines, cursor(100)
+            ]),
+            marks.length ? h('div', { class: 'lb-marks', attrs: { 'aria-hidden': true } }, marks.map((e, i) => h('span', {
+              key: i, style: { left: X(e.at) / 6 + '%', color: events[e.kind][2] }, attrs: { title: clock(e.at, true) + ' ' + describe(e) }
+            }, events[e.kind][0]))) : null,
+            ...paths.map(lane),
+            h('div', { class: 'lb-axis lb-muted', attrs: { 'aria-hidden': true } }, ticks.map((time, i) => h('span', {
+              key: time, class: { 'lb-minor': i % 2 === 1, 'lb-first': X(time) < 30, 'lb-last': X(time) > 570 }, style: { left: X(time) / 6 + '%' }
+            }, this.range === 'week' ? weekday(time) : clock(time))))
+          ]),
+          h('div', { class: 'lb-readout' }, selected ? details.map(([title, text]) => h('div', [title ? h('strong', title + ' ') : null, text]))
+            : [h('div', { class: 'lb-legend' }, [
+              ...Object.entries(laneStates).map(([state, [label]]) => h('span', { key: state }, [swatch(samples[state]()), label])),
+              h('span', { key: 'none' }, [swatch(samples.none()), 'No data']),
+              ...kinds.map(kind => h('span', { key: kind }, [h('b', { style: { color: events[kind][2] } }, events[kind][0]),
+                events[kind][1][0].toUpperCase() + events[kind][1].slice(1)]))
+            ])]),
+          this.storedError ? h('div', { class: 'lb-note lb-readout', attrs: { role: 'status' } }, this.storedError) : null
+        ])
+      ])
+    },
     traffic(h, s) {
       const paths = Array.isArray(s.paths) ? s.paths : []
       const duration = Math.max(0, s.updated - s.since)
@@ -914,7 +1350,9 @@ module.exports = {
           h('div', { class: 'lb-chart' }, [
             h('div', { class: 'lb-header' }, [h('h2', { class: 'lb-title' }, 'Live traffic'), muted(h, 'Session ' + elapsed)]),
             h('div', { class: 'lb-rates' }, [speed('rx', 'Download'), speed('tx', 'Upload')]),
-            this.history.length > 1 ? this.graph(h) : h('div', { class: 'lb-empty' }, 'Collecting traffic data…')
+            this.rangeButtons(h),
+            this.range !== 'minute' ? this.storedGraph(h)
+              : this.history.length > 1 ? this.graph(h) : h('div', { class: 'lb-empty' }, 'Collecting traffic data…')
           ]),
           h('div', { class: 'lb-links' }, [
             h('div', { class: 'lb-header' }, [h('h2', { class: 'lb-title' }, 'Internet connections'),

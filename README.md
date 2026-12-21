@@ -8,12 +8,12 @@ For example, use hotel Wi-Fi and a phone’s cellular connection together. A sin
 
 [Download LinkBond](https://github.com/yannelli/linkbond/releases/latest) · [Guided setup](#how-do-i-set-it-up) · [Speed test](#how-do-i-compare-uplink-speeds) · [Compare alternatives](docs/speedify-openmptcprouter-alternatives.md) · [Modes](#which-mode-should-i-use) · [Link priorities](#how-do-i-set-link-priorities) · [Auto SOCKS](#can-a-tethered-link-use-auto-socks) · [Router VPNs](#can-i-run-a-router-vpn-over-linkbond) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
 
-<p align="center"><img src="docs/assets/dashboard.png" width="960" alt="LinkBond dashboard comparing speeds, providers, delay and quality on two online connections"></p>
+<p align="center"><img src="docs/assets/dashboard.png" width="960" alt="LinkBond dashboard with a day of delay and uptime history for two online connections"></p>
 
 ## What do I need?
 
 - **One server.** Use a dedicated Linux VPS with a reachable IPv4 address or a Linux machine at home. A VPS is a computer you rent from a hosting provider. Pick one near you. The server provides the internet connection websites see.
-- **One client.** Choose the router to cover devices on its main network, or choose Linux to cover just that computer. A server pairs with one client. A router can save several servers and use one at a time.
+- **One client.** Choose the router to cover every device on its main network or the devices, addresses and networks you select. Choose Linux to cover just that computer. A server pairs with one client. A router can save several servers and use one at a time.
 - **A second connection** to combine links. You can set up and test with one.
 
 | Device | Requirements |
@@ -23,11 +23,11 @@ For example, use hotel Wi-Fi and a phone’s cellular connection together. A sin
 | Linux client | The same Linux platforms with systemd, TUN and `iproute2`. Each connection needs a distinct IPv4 address and a default route. |
 | Linux processors | x86-64 (Intel/AMD), ARM64 and ARMv7. The installer picks the binary automatically. |
 
-See the [150/50 Mbps lab tests](PERFORMANCE.md#uneven-links-in-112) for a comparison of direct, Bonded and Redundant downloads. Link speed, delay, packet loss and the server all affect the result. The dashboard previews use example data.
+See the [lab tests](PERFORMANCE.md#queues-ordering-and-failover-in-113) for speed, delay during a transfer and link failures on 150/50 Mbps links. Link speed, delay, packet loss and the server all affect the result. Choose **Hour**, **Day** or **7 days** above the traffic chart to see each link’s uptime, dropouts, delay and traffic, recorded by the router even while the page is closed. The dashboard previews use example data.
 
 ## How do I set it up?
 
-On a Mac or Linux computer, [download `linkbond-1.12.1.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.12.1/linkbond-1.12.1.tar.gz) and extract it. Open a terminal in the extracted folder and run:
+On a Mac or Linux computer, [download `linkbond-1.13.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.13.0/linkbond-1.13.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
 
 ```sh
 sh setup.sh
@@ -61,9 +61,9 @@ Check the suggested IPv4 address and confirm the install. If you use a home serv
 sh setup.sh router
 ```
 
-Enter the router address or press Enter for `192.168.8.1`. Use the router’s admin password when SSH asks. Reload the [admin panel](http://192.168.8.1/#/linkbond) and open **Applications → LinkBond**. Paste the code, choose **Pair server**, leave **Balanced (Auto)** selected and choose **Turn on LinkBond**. The default covers all devices on the main network. To try one device first, select it from the list.
+Enter the router address or press Enter for `192.168.8.1`. Use the router’s admin password when SSH asks. Reload the [admin panel](http://192.168.8.1/#/linkbond) and open **Applications → LinkBond**. Paste the code, choose **Pair server**, leave **Balanced (Auto)** selected and choose **Turn on LinkBond**. The default covers all devices on the main network. To cover only some, choose **Selected devices and networks** and tick them in the list.
 
-<p align="center"><img src="docs/assets/setup.png" width="30%" alt="Step 1: paste the server pairing code"> <img src="docs/assets/devices.png" width="30%" alt="Step 2: choose Balanced and select a laptop"> <img src="docs/assets/test.png" width="30%" alt="Step 3: check the connection"></p>
+<p align="center"><img src="docs/assets/setup.png" width="30%" alt="Step 1: paste the server pairing code"> <img src="docs/assets/devices.png" width="30%" alt="Step 2: choose Balanced and select devices"> <img src="docs/assets/test.png" width="30%" alt="Step 3: check the connection"></p>
 
 **Linux computer:** Extract the same download on that computer. In its terminal, run:
 

@@ -84,23 +84,81 @@ local function ipv4(address)
     return value
 end
 
-local function valid_client(c, client)
-    if client == '' then return true end
-    local ip = ipv4(client)
+local max_clients = 64
+
+local function main_lan(c)
     local lan = c:get('network', 'lan', 'ipaddr')
     if type(lan) == 'table' then lan = lan[1] end
-    if not ip or type(lan) ~= 'string' then return false end
+    if type(lan) ~= 'string' then return nil end
     local address, prefix = lan:match('^([^/]+)/(%d%d?)$')
     local router = ipv4(address or lan)
     local mask = ipv4(c:get('network', 'lan', 'netmask'))
     if prefix then
-        if tonumber(prefix) > 32 then return false end
+        if tonumber(prefix) > 32 then return nil end
         mask = 2^32 - 2^(32 - tonumber(prefix))
     end
-    if not router or ip == router or not mask or mask == 0 then return false end
+    if not router or not mask or mask == 0 then return nil end
     local size = 2^32 - mask
-    local network = router - router % size
-    return 2^32 % size == 0 and ip > network and ip < network + size - 1
+    if 2^32 % size ~= 0 then return nil end
+    return router - router % size, size, router
+end
+
+local function network_name(first, size)
+    local parts, bits = {}, 32
+    for i = 3, 0, -1 do parts[#parts + 1] = math.floor(first / 256^i) % 256 end
+    while size > 1 do size, bits = size / 2, bits - 1 end
+    return table.concat(parts, '.') .. '/' .. bits
+end
+
+local function lan_networks(c)
+    local network, size = main_lan(c)
+    return network and { network_name(network, size) } or {}
+end
+
+-- Returns canonical entries, or nil and a message. Hosts and networks must be on the main LAN.
+local function parse_clients(c, entries)
+    local count = 0
+    for _ in pairs(entries) do count = count + 1 end
+    if count ~= #entries or count > max_clients then
+        return nil, 'Choose up to ' .. max_clients .. ' devices and networks.'
+    end
+    local network, size, router = main_lan(c)
+    local list, ranges = {}, {}
+    for _, entry in ipairs(entries) do
+        if type(entry) ~= 'string' then return nil, 'Check the device list.' end
+        local address, bits = entry:match('^([%d.]+)/([1-9]%d?)$')
+        local first = ipv4(address or entry)
+        bits = tonumber(bits) or 32
+        if not first or bits > 32 then return nil, entry .. ' is not an IPv4 address or network.' end
+        local length = 2^(32 - bits)
+        if first % length ~= 0 then
+            return nil, entry .. ' is not a network address. Use ' .. network_name(first - first % length, length) .. '.'
+        end
+        if not network or first < network or first + length > network + size
+            or (bits == 32 and (first == router or first == network or first == network + size - 1)) then
+            return nil, entry .. ' is not a device or network on the main LAN.'
+        end
+        local canonical = bits == 32 and (address or entry) or entry
+        for _, other in ipairs(ranges) do
+            if first < other.last and other.first < first + length then
+                return nil, canonical .. ' overlaps ' .. other.entry .. '.'
+            end
+        end
+        ranges[#ranges + 1] = { first = first, last = first + length, entry = canonical }
+        list[#list + 1] = canonical
+    end
+    return list
+end
+
+-- 1.13 saves the list and repeats it in client, which 1.12 and earlier reject.
+-- A different client value means an older package changed the scope.
+local function saved_clients(c)
+    local client = c:get('linkbond', 'main', 'client') or ''
+    local list = c:get('linkbond', 'main', 'clients')
+    if type(list) == 'table' and table.concat(list, ' ') == client then return list end
+    local entries = {}
+    for entry in client:gmatch('%S+') do entries[#entries + 1] = entry end
+    return entries
 end
 
 local function status(enabled)
@@ -132,9 +190,9 @@ local function devices(c)
     local f = io.open('/tmp/dhcp.leases', 'r')
     if not f then return list end
     for line in f:lines() do
-        local expires, ip, name = line:match('^(%d+)%s+%S+%s+(%S+)%s+(%S+)')
-        if ip and (expires == '0' or tonumber(expires) > os.time()) and valid_client(c, ip) then
-            list[#list + 1] = { ip = ip, name = name ~= '*' and name or '' }
+        local expires, mac, ip, name = line:match('^(%d+)%s+(%S+)%s+(%S+)%s+(%S+)')
+        if ip and (expires == '0' or tonumber(expires) > os.time()) and parse_clients(c, { ip }) then
+            list[#list + 1] = { ip = ip, name = name ~= '*' and name or '', mac = mac }
         end
     end
     f:close()
@@ -149,10 +207,12 @@ function M.get_config()
     local server, peer = present('server'), present('peer.pem')
     local key, cert = present('key.pem'), present('local.pem')
     local incomplete = server ~= peer or key ~= cert or (server and not key)
+    local clients = saved_clients(c)
     return {
         paired = server and peer and key and cert,
         setupError = incomplete and 'Some pairing files are missing. Restore your LinkBond backup before continuing.' or '',
         devices = devices(c),
+        networks = lan_networks(c),
         links = links(c),
         priorities = saved_priorities(c),
         hasAutoSocks = type(socks_port) == 'string',
@@ -161,7 +221,8 @@ function M.get_config()
         tailscale = c:get('linkbond', 'main', 'tailscale') == '1',
         wireguard = c:get('linkbond', 'main', 'wireguard') == '1',
         vpnFallback = c:get('linkbond', 'main', 'vpn_fallback') == 'block' and 'block' or 'wan',
-        client = c:get('linkbond', 'main', 'client') or '',
+        client = table.concat(clients, ' '),
+        clients = clients,
         mode = modes[mode] and mode or 'redundant',
         profile = saved_profile(c),
         status = status(enabled)
@@ -219,16 +280,31 @@ function M.set_config(p)
             return { error = 'Choose an available LinkBond server.' }
         end
     end
-    local previous = c:get('linkbond', 'main', 'client')
-    if (p.enabled or p.client ~= previous) and not valid_client(c, p.client) then
-        return { error = 'Enter a device IPv4 address on the main LAN.' }
+    -- Older dashboards send only client, with one address or none.
+    local entries = p.clients
+    if entries == nil then
+        entries = {}
+        for entry in p.client:gmatch('%S+') do entries[#entries + 1] = entry end
+    elseif type(entries) ~= 'table' then
+        return { error = 'Check the device list.' }
     end
-    if p.client == '' then
-        if previous and not c:delete('linkbond', 'main', 'client') then
-            return { error = 'Could not clear the client address.' }
+    local previous = saved_clients(c)
+    local clients, message = parse_clients(c, entries)
+    if not clients then
+        local same = #entries == #previous
+        for i, entry in ipairs(previous) do same = same and entries[i] == entry end
+        if p.enabled or not same then return { error = message } end
+        clients = previous
+    end
+    if #clients == 0 then
+        for _, option in ipairs({ 'clients', 'client' }) do
+            if c:get('linkbond', 'main', option) and not c:delete('linkbond', 'main', option) then
+                return { error = 'Could not clear the device list.' }
+            end
         end
-    elseif not c:set('linkbond', 'main', 'client', p.client) then
-        return { error = 'Could not save the client address.' }
+    elseif not c:set('linkbond', 'main', 'clients', clients)
+        or not c:set('linkbond', 'main', 'client', table.concat(clients, ' ')) then
+        return { error = 'Could not save the device list.' }
     end
     if not save_links(c, 'priorities', encoded) then
         return { error = 'Could not save link priorities.' }
@@ -245,7 +321,7 @@ function M.set_config(p)
         or not c:commit('linkbond') then
         return { error = 'Could not save LinkBond settings.' }
     end
-    return { ok = true, tailscale = p.tailscale, wireguard = p.wireguard, vpnFallback = p.vpnFallback, socksLinks = p.socksLinks }
+    return { ok = true, clients = clients, tailscale = p.tailscale, wireguard = p.wireguard, vpnFallback = p.vpnFallback, socksLinks = p.socksLinks }
 end
 
 local function active_status()
@@ -318,6 +394,25 @@ function M.test()
     end
     if address ~= s.server then return { ok = false, message = 'The public IPv4 address differs from the server address.' } end
     return { ok = true, message = 'The public IPv4 address matches the server (' .. address .. ').' }
+end
+
+local history_ranges = { hour = true, day = true, week = true }
+
+function M.history(p)
+    if type(p) ~= 'table' or not history_ranges[p.range] then
+        return { error = 'Choose a valid history range.' }
+    end
+    local file = io.open('/var/run/linkbond-history-' .. p.range .. '.json', 'r')
+    if not file then return { error = 'Waiting for connection history from the LinkBond service.' } end
+    local data = file:read(524288)
+    file:close()
+    local ok, h = pcall(json.decode, data or '')
+    if not ok or type(h) ~= 'table' or h.range ~= p.range or type(h.start) ~= 'number' or type(h.width) ~= 'number'
+        or type(h.tunnel) ~= 'table' or type(h.paths) ~= 'table' or type(h.events) ~= 'table' then
+        return { error = 'Could not read the connection history.' }
+    end
+    h.now = os.time()
+    return h
 end
 
 return M

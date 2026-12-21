@@ -2,7 +2,7 @@
 
 Run `sh check.sh` on Linux or macOS with Go 1.24 or newer, Python 3.10+, Node.js 20+ and Lua 5.1+ with `luac`. Use a host supported by the Go race detector. Go uses the standard library. The GL.iNet admin panel provides Vue 2, UCI and the authenticated RPC environment.
 
-The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.12.1 && shasum -a 256 -c SHA256SUMS)`.
+The script checks formatting, vets the host and Linux builds, runs race tests, runs shell, JavaScript and Lua fixtures and builds the download. The Linux-only tests run on Linux. To run them from a Mac, cross-compile with `GOOS=linux GOARCH=arm64 go test -c -o /tmp/linkbond.test .`, transfer that binary to a disposable ARM64 Linux VM and run it there with `-test.timeout 45s`. The routing tests use mocks. Use `python3 build.py` for a build alone. Verify only the current output directory with `(cd dist/linkbond-1.13.0 && shasum -a 256 -c SHA256SUMS)`.
 
 ## Source layout
 
@@ -19,7 +19,7 @@ The script checks formatting, vets the host and Linux builds, runs race tests, r
 
 ## Go build profile
 
-Go automatically uses `default.pgo` for profile-guided optimization. Check the `-pgo` entry in `go version -m dist/linkbond-1.12.1/linkbond-linux-arm64`. To build a comparison binary, pass `-pgo=off` to `go build` with the same architecture and build flags.
+Go automatically uses `default.pgo` for profile-guided optimization. Check the `-pgo` entry in `go version -m dist/linkbond-1.13.0/linkbond-linux-arm64`. To build a comparison binary, pass `-pgo=off` to `go build` with the same architecture and build flags.
 
 The 1.7 profile combines client and server CPU samples from a Go 1.27.3 build of 1.6 on Debian 13 ARM64. To refresh it, instrument a disposable copy with `runtime/pprof` at startup and stop profiling on clean exit. Build with `-trimpath -pgo=off`. Run both ends with TUN, TLS and MPTCP over two 180 Mbps virtual WANs with 4 ms delay each way. Run two parallel TCP streams for 16 seconds in each direction in Bonded and five seconds each in Redundant. Merge the profiles with `go tool pprof -proto client.pprof server.pprof > default.pgo`. Inspect the profile for private paths and labels before adding it. Compare release binaries without instrumentation using the [performance checks](PERFORMANCE.md).
 
@@ -27,11 +27,19 @@ The 1.7 profile combines client and server CPU samples from a Go 1.27.3 build of
 
 1. Start with two disposable Linux machines. Pair from the archive. Check that the peer files match the other machine’s public certificates. Reject wrong codes, an unknown recovery identity and accidental role changes. Repeat setup and verify keys stay the same.
 2. Check public HTTPS through `tunbond`, private routes and direct SSH. Exercise two uplinks, a link outage and recovery. Block forwarding in a test namespace and verify failed setup restores the previous routes. Stop both services and check the original policy, firewall tables and forwarding state.
-3. On a test Slate 7, install through SSH with a separate management connection. Check the wizard, DHCP device list, manual address, mode change, second server and connection test. Compare configuration and pairing files before and after an upgrade. Inspect the responsive dashboard and keyboard controls.
+3. On a test Slate 7, install through SSH with a separate management connection. Check the wizard, device checklist, manual addresses and networks, history ranges, mode change, second server and connection test. Compare configuration and pairing files before and after an upgrade. Inspect the responsive dashboard and keyboard controls.
 4. On two virtual links, check Primary and Backup in both directions. Disconnect the primary link during a download, verify the checksum and restore the link. Check Secondary under load and confirm Never removes the link’s tunnel and routing rule. Test a 1.4 peer in both roles.
 5. Check [router VPN clients](docs/operations.md#router-vpn-clients) separately and together. Verify the peer sees the server’s exit, unrelated sockets stay on their normal routes, a lost WAN leaves the VPN online, and both fallback settings work when the server stops. Check native rules and WireGuard settings after disconnecting.
 6. Check [Auto SOCKS](docs/operations.md#auto-socks) on two virtual WANs. Verify the tunnel, ISP request and individual speed test reach the proxy. Refuse connections, check for direct packets and restore the proxy. Change gateways and check LAN scope and DNS with the app’s TCP redirect active.
 7. Publish only the artifacts named in the release checksum file, plus `SHA256SUMS`. Never include private configuration, real network screenshots, keys or live codes.
+
+## Transport checks in 1.13.0
+
+The [1.13 measurements](PERFORMANCE.md#queues-ordering-and-failover-in-113) use the lab from 1.12 with the 1.12.1 and 1.13.0 ARM64 builds in alternating order. For link failures, send tunnel pings every 20 ms and change `netem` on the first WAN two seconds into a nine-second run. Run each event idle and during a four-stream download in Bonded, Balanced and Redundant, and again with the second WAN set to Backup. Record the longest gap between replies, replies over 250 ms and lost pings. Up to two pings sent as a run ends count as lost.
+
+Check both directions with a 1.4 and a 1.12.1 peer in either role, a 60 Mbit/s and a 1 Mbit/s UDP stream, and the 40 MiB transfers through an 8.5-second cut from [1.12.0](#transport-checks-in-1120). `ip -s link show tunbond` should show no new transmit drops after a download. The kernel link check needs Linux: run the cross-compiled test binary in the VM.
+
+We upgraded the two x86-64 servers from 1.12.1 with the same backup, executable, certificate and listener checks as before. A second instance of the installed executable answered echo requests through an isolated TUN interface over two TLS connections in both modes, and each connection used CUBIC. The Slate 7 was offline, so the router package, the history file on flash and the routing scope rules ran only in the checks above and in a namespace with nftables.
 
 ## Tunnel congestion control in 1.12.1
 

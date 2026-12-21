@@ -54,11 +54,19 @@ func openTunnel(server bool) (*os.File, error) {
 	return f, nil
 }
 
+// Per-connection settings for a path.
+//
+// The kernel otherwise buffers megabytes of unsent data per connection,
+// which hides a full path from the scheduler and adds seconds of delay on a
+// slow one. Older multipath sockets reject the option.
+//
 // The scheduler meters each path by the delivery rate it measures. BBR
 // paces to the rate it measures in turn, so the two hold each other at a
 // fraction of the link. CUBIC grows until the scheduler's limit applies.
 // Reno does too, and every kernel has it.
-func setCongestion(fd uintptr) {
+func tunePath(fd uintptr) {
+	const tcpNotsentLowat = 25
+	syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, tcpNotsentLowat, 128<<10)
 	if syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, syscall.TCP_CONGESTION, "cubic") != nil {
 		syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, syscall.TCP_CONGESTION, "reno")
 	}
@@ -71,7 +79,7 @@ func dialWAN(ctx context.Context, wan uplink, address string, multipath bool) (n
 		var sockErr error
 		if err := raw.Control(func(fd uintptr) {
 			sockErr = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, wan.Device)
-			setCongestion(fd)
+			tunePath(fd)
 		}); err != nil {
 			return err
 		}
@@ -85,7 +93,11 @@ func dialWAN(ctx context.Context, wan uplink, address string, multipath bool) (n
 		if wan.Device == "" || !validEndpoint(source) {
 			return nil, fmt.Errorf("Auto SOCKS needs a WAN device and IPv4 source")
 		}
-		return dialSOCKS(ctx, &d, proxy, address)
+		conn, err := dialSOCKS(ctx, &d, proxy, address)
+		if err != nil {
+			return nil, err
+		}
+		return proxied{conn}, nil
 	}
 	d.SetMultipathTCP(multipath)
 	return d.DialContext(ctx, "tcp4", address)

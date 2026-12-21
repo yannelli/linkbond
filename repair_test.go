@@ -8,7 +8,7 @@ import (
 func TestRepairWindow(t *testing.T) {
 	var w repairWindow
 	w.remember(1, getFrame(1))
-	for i := range len(w.items) {
+	for i := range repairLimit {
 		w.remember(uint64(i+2), getFrame(2))
 	}
 	if w.used != len(w.items) || w.items[w.first].end != 2 {
@@ -71,6 +71,7 @@ func TestRepairStrandedStripes(t *testing.T) {
 			src, dst := b.lanes[1], b.lanes[2]
 			for seq := uint64(1); seq <= 16; seq++ {
 				frame := getFrame(1200)
+				frame.thin = seq == 9
 				order.PutUint16(frame.buf[:], dataStriped|1200)
 				order.PutUint64(frame.buf[2:], seq)
 				src.account(frame, now)
@@ -93,7 +94,8 @@ func TestRepairStrandedStripes(t *testing.T) {
 			if len(dst.queue) != 14 || dst.assigned != 14*1200 || src.pending.used+dst.pending.used != 0 {
 				t.Fatal("repair lost, repeated or miscounted packets")
 			}
-			for seq := uint64(3); seq <= 16; seq++ {
+			// The low-rate flow's packet goes first, the rest in order.
+			for _, seq := range []uint64{9, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16} {
 				frame := <-dst.queue
 				if order.Uint64(frame.buf[2:]) != seq || order.Uint16(frame.buf[:]) != dataStriped|1200 {
 					t.Fatal("changed sequence, order or frame type")

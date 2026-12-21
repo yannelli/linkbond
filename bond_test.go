@@ -274,8 +274,9 @@ func TestLiveModeChange(t *testing.T) {
 			return true
 		})
 	}
-	if client.duplicates.Load() != 1 || server.duplicates.Load() != 1 {
-		t.Fatal("bonded mode duplicated packets")
+	// Bonded mode copies a low-rate flow such as this one on a second path.
+	if client.duplicates.Load() != 12 || server.duplicates.Load() != 12 {
+		t.Fatal("bonded mode did not send each low-rate packet exactly twice")
 	}
 	if first.connects.Load() != 1 || second.connects.Load() != 1 {
 		t.Fatal("switch reconnected the paths")
@@ -288,7 +289,7 @@ func TestLiveModeChange(t *testing.T) {
 	connect(1)
 	waitFor(t, func() bool { active, pending := client.requestMode(false); return !active && !pending })
 	exchange(14)
-	waitFor(t, func() bool { return client.duplicates.Load() == 2 && server.duplicates.Load() == 2 })
+	waitFor(t, func() bool { return client.duplicates.Load() == 13 && server.duplicates.Load() == 13 })
 }
 
 func TestCombinedReceipt(t *testing.T) {
