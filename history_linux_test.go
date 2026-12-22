@@ -11,7 +11,7 @@ import (
 func TestHistoryObservesStatusReports(t *testing.T) {
 	views := filepath.Join(t.TempDir(), "history-")
 	h := newHistory("", views)
-	now := time.Now()
+	now := time.Now().Truncate(30 * time.Second).Add(10 * time.Second)
 	quality := &probeQuality{measured: now, mos: 4.2}
 	r := report{State: "switching", Mode: "bonded", Profile: "vps", Since: 1, Paths: []pathReport{
 		{Name: "wan", Device: "eth0", Online: true, RTT: 30, quality: quality},

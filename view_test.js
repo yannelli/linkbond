@@ -619,6 +619,9 @@ test('Auto SOCKS status and speed comparisons follow the actual path, including 
   await vm.refresh()
   assert.doesNotMatch(vm.text(), /Test complete|12.0 Mbps|Primary · Auto SOCKS/)
   assert.match(vm.text(), /Transport MPTCP/)
+  vm.nextConfig = { ...vm.config, status: { ...vm.config.status, paths: [{ ...proxy, autoSocks: false, udp: true }] } }
+  await vm.refresh()
+  assert.match(vm.text(), /Transport UDP/)
 })
 
 test('single link status distinguishes standby, Never and path errors', t => {

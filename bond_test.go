@@ -38,7 +38,7 @@ func (t testTun) Write(buf []byte) (int, error) { t.out <- bytes.Clone(buf); ret
 // Deliver one packet as a path does at the end of a burst.
 func deliverOne(b *bond, id uint32, l *lane, seq uint64, packet []byte, striped bool) error {
 	in := new(inbound)
-	if err := b.receive(id, l, seq, packet, striped, in); err != nil {
+	if err := b.receive(id, l, seq, packet, striped, in, true); err != nil {
 		return err
 	}
 	return b.deliver(id, l, in)
@@ -202,8 +202,8 @@ func connectedEnds(t *testing.T) (*bond, *bond, func(uint32) (context.CancelFunc
 			t.Fatal(err)
 		}
 		stats := &health{}
-		go server.runLane(ctx, tls.Server(s, sc), 0, &health{})
-		go client.runLane(ctx, tls.Client(c, cc), id, stats)
+		go server.runLane(ctx, tls.Server(s, sc), 0, &health{}, nil)
+		go client.runLane(ctx, tls.Client(c, cc), id, stats, nil)
 		waitFor(t, stats.online.Load)
 		return cancel, stats
 	}
@@ -374,7 +374,7 @@ func TestFirstProbeTravelsWithHello(t *testing.T) {
 	defer cancel()
 	client, _ := makeEnd(t, false)
 	stats := &health{}
-	go client.runLane(ctx, tls.Client(a, cc), 9, stats)
+	go client.runLane(ctx, tls.Client(a, cc), 9, stats, nil)
 	server := tls.Server(z, sc)
 	server.SetDeadline(time.Now().Add(2 * time.Second))
 	var hello [20]byte

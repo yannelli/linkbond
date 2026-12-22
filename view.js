@@ -1336,7 +1336,7 @@ module.exports = {
       const metric = (label, value) => h('div', { class: 'lb-header' }, [muted(h, label), h('span', value)])
       const transport = p => {
         if (p.autoSocks) return p.online ? 'Auto SOCKS · TCP' : 'Auto SOCKS · Offline'
-        return p.online ? (p.mptcp ? 'MPTCP' : 'TCP fallback') : 'Offline'
+        return p.online ? (p.udp ? 'UDP' : p.mptcp ? 'MPTCP' : 'TCP fallback') : 'Offline'
       }
       const details = p => h('div', { key: p.device }, [
         h('strong', linkName(p.name) + ' · ' + p.device),

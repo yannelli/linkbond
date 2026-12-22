@@ -19,7 +19,7 @@ For example, use hotel Wi-Fi and a phone’s cellular connection together. A sin
 | Device | Requirements |
 | --- | --- |
 | GL.iNet Slate 7 (GL-BE3600) | Router mode, GL.iNet 4.10.3, Multi-WAN, `opkg` and `fw4`. The package targets `aarch64_cortex-a53_neon-vfpv4`. |
-| Linux server | Debian 12+ or Ubuntu 24.04+ with systemd, TUN, one IPv4 default route, `iproute2` and `nftables`. Allow incoming **TCP 65461**. |
+| Linux server | Debian 12+ or Ubuntu 24.04+ with systemd, TUN, one IPv4 default route, `iproute2` and `nftables`. Allow incoming **TCP 65461**, and UDP 65461 for the faster [UDP data path](docs/operations.md#udp-data-path). |
 | Linux client | The same Linux platforms with systemd, TUN and `iproute2`. Each connection needs a distinct IPv4 address and a default route. |
 | Linux processors | x86-64 (Intel/AMD), ARM64 and ARMv7. The installer picks the binary automatically. |
 
@@ -27,13 +27,13 @@ See the [lab tests](PERFORMANCE.md#queues-ordering-and-failover-in-113) for spee
 
 ## How do I set it up?
 
-On a Mac or Linux computer, [download `linkbond-1.14.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.14.0/linkbond-1.14.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
+On a Mac or Linux computer, [download `linkbond-1.15.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.15.0/linkbond-1.15.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
 
 ```sh
 sh setup.sh
 ```
 
-1. Allow incoming TCP port **65461** on your server. Choose **4** to install on a remote server, or **1** if you’re on the server. Keep the window open when the code appears.
+1. Allow incoming TCP and UDP port **65461** on your server. Choose **4** to install on a remote server, or **1** if you’re on the server. Keep the window open when the code appears.
 2. In a second terminal, run `sh setup.sh` again. Choose **3** to install on your Slate 7, or **2** if you’re on the Linux client.
 3. Paste the code into **Applications → LinkBond** on the router or into the Linux client prompt. Start with **Balanced**.
 
@@ -41,7 +41,7 @@ The commands below open the same options directly. If you used the menu, skip to
 
 ### 1. Prepare the server
 
-In your hosting provider’s firewall, allow TCP port **65461**. At home, forward that port to the server’s LAN address instead. A home connection behind carrier NAT may need a VPS. Keep the router and server on different machines.
+In your hosting provider’s firewall, allow TCP and UDP port **65461**. At home, forward both to the server’s LAN address instead. Without UDP, LinkBond works over TCP alone but is much slower on links that lose packets. A home connection behind carrier NAT may need a VPS. Keep the router and server on different machines.
 
 From a Mac or Linux computer, run:
 

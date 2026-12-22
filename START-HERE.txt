@@ -10,7 +10,7 @@ network to use LinkBond, the router is your client.
 
    Choose 4 for a server you sign into over SSH or 1 if this computer
    is the server. The server needs a reachable IPv4 address and incoming
-   TCP port 65461. Keep the setup window open when the code appears.
+   TCP and UDP port 65461. Keep the setup window open when the code appears.
 
 2. Open a second terminal in this folder. Run sh setup.sh again.
 

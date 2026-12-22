@@ -62,6 +62,7 @@ type pathReport struct {
 	Standby           bool    `json:"standby"`
 	Online            bool    `json:"online"`
 	MPTCP             bool    `json:"mptcp"`
+	UDP               bool    `json:"udp,omitempty"` // Data leaves over UDP (linkbond/5).
 	AutoSocks         bool    `json:"autoSocks,omitempty"`
 	RTT               float64 `json:"rtt"`
 	Jitter            float64 `json:"jitter"`
@@ -314,7 +315,7 @@ func (p *path) connect(ctx context.Context, b *bond, server string, config *tls.
 				}
 				next <- fresh
 			}()
-			err = b.runLane(lane, tls.Client(raw, config), uint32(p.Index), &p.stats)
+			err = b.runLane(lane, tls.Client(raw, config), uint32(p.Index), &p.stats, p.datagrams(address))
 			stop()
 			if raw = <-next; raw != nil {
 				continue
@@ -333,6 +334,15 @@ func (p *path) connect(ctx context.Context, b *bond, server string, config *tls.
 		}
 		pause = min(2*time.Second, 2*pause)
 	}
+}
+
+// linkbond/5 carries data over UDP from the same device and source. SOCKS5
+// CONNECT carries TCP only, so an Auto SOCKS path keeps its data on TCP.
+func (p *path) datagrams(address string) datagramDialer {
+	if p.Proxy != "" {
+		return nil
+	}
+	return func() (*net.UDPConn, error) { return dialDatagrams(p.uplink, address) }
 }
 
 // A connection attempt retries its first packet after one second and then
@@ -513,6 +523,9 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 	through := s.b.trafficTier(now)
 	for _, p := range s.paths {
 		snapshot := p.snapshot()
+		if l := s.b.lanes[uint32(p.Index)]; l != nil {
+			snapshot.UDP = l.udp.carrying()
+		}
 		snapshot.Priority = priorityFor(desired.priorities, p.Name)
 		snapshot.EffectivePriority = effectivePriority(p.Name, snapshot.Priority)
 		if snapshot.Online {

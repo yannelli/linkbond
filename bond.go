@@ -21,8 +21,9 @@ const (
 	tunnel         = "tunbond"
 	clientIP       = "172.31.254.250"
 	serverIP       = "172.31.254.249"
-	mtu            = 1380
-	header         = 10 // 4-bit kind, 12-bit payload length, uint64 sequence, timestamp or receipt
+	mtu            = 1380 // Largest inner packet. The tunnel MTU for peers before 1.15.
+	datagramMTU    = 1340 // Tunnel MTU for linkbond/5. Fits one datagram on mobile networks.
+	header         = 10   // 4-bit kind, 12-bit payload length, uint64 sequence, timestamp or receipt
 	dataStriped    = 0x1000
 	pingFrame      = 0x2000
 	pongFrame      = 0x3000
@@ -107,6 +108,8 @@ type lane struct {
 	partialReceipts atomic.Bool
 	receipt         chan struct{}
 	receiptDue      bool
+	receipted       uint64        // Bytes the peer confirmed by receipt. Equals acked unless UDP confirmed some.
+	udp             *datagramPath // linkbond/5. Nil unless negotiated.
 }
 
 type bond struct {
@@ -130,6 +133,8 @@ type bond struct {
 	rate              deliveryRate
 	counters
 	duplicates, remoteDuplicates atomic.Uint64
+	datagrams                    *datagramServer // linkbond/5 on the server. Nil without a UDP socket.
+	resize                       func(int)       // Sets the server's tunnel MTU for its peer. Nil on a client.
 }
 
 func newBond(tun io.ReadWriter, server bool) *bond {
@@ -297,12 +302,21 @@ func (b *bond) send(frame *packetFrame, wait bool, busy *[]*lane) bool {
 	}
 	var only *lane
 	carriers := 0
-	for _, l := range b.lanes {
+	skipStalled := b.copyPath(through) // linkbond/5
+	carries := func(l *lane) bool {
 		// A new v4 server lane has no priority until its first client probe.
-		if l.stats.tier > through || (b.server && !l.legacy && l.feedbackAt.IsZero()) {
+		return l.stats.tier <= through && !(b.server && !l.legacy && l.feedbackAt.IsZero()) && !(skipStalled && l.udpStalled())
+	}
+	for _, l := range b.lanes {
+		if carries(l) {
+			carriers++
+		}
+	}
+	frame.solo = carriers == 1 // Before a queue shares the frame.
+	for _, l := range b.lanes {
+		if !carries(l) {
 			continue
 		}
-		carriers++
 		frame.retain()
 		select {
 		case l.queue <- frame:
@@ -383,8 +397,10 @@ func validPacket(packet []byte, server bool) bool {
 	return src == routerAddr && (dst == vpsAddr || (dst.IsGlobalUnicast() && !dst.IsPrivate() && !cgnat.Contains(dst)))
 }
 
-// Account for a data frame and queue its packet for delivery.
-func (b *bond) receive(id uint32, l *lane, seq uint64, packet []byte, striped bool, in *inbound) error {
+// Account for a data frame and queue its packet for delivery. A frame that
+// arrived over UDP (linkbond/5) is confirmed by ACK frames, not receipts, and
+// a resend after random loss says nothing about the other paths.
+func (b *bond) receive(id uint32, l *lane, seq uint64, packet []byte, striped bool, in *inbound, tcp bool) error {
 	valid := validPacket(packet, b.server)
 	if valid {
 		l.stats.rx.Add(uint64(len(packet)))
@@ -394,7 +410,7 @@ func (b *bond) receive(id uint32, l *lane, seq uint64, packet []byte, striped bo
 		b.mu.Unlock()
 		return net.ErrClosed
 	}
-	if striped {
+	if striped && tcp {
 		if seq > l.top {
 			l.top = seq
 		} else {
@@ -484,8 +500,26 @@ func (b *bond) writer(ctx context.Context, l *lane, started time.Time) error {
 	every := probeFast
 	tick := time.NewTimer(every)
 	defer tick.Stop()
-	if b.server {
+	if b.server || l.udp != nil {
 		tick.Stop() // Only the client probes.
+	}
+	if !b.server && l.udp != nil {
+		// A UDP writer can wait on its window or pacing, so heartbeats keep
+		// their own schedule. Writes on the TLS connection are serialized.
+		go func() {
+			for wait := probeFast; ; {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+				var err error
+				if wait, err = b.heartbeat(l, started, time.Now()); err != nil {
+					l.conn.NetConn().Close()
+					return
+				}
+			}
+		}()
 	}
 	var lastReceipt uint64
 	var batch [recordSize]byte
@@ -495,12 +529,9 @@ func (b *bond) writer(ctx context.Context, l *lane, started time.Time) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case now := <-tick.C:
-			if err := b.probe(l, started); err != nil {
+			var err error
+			if every, err = b.heartbeat(l, started, now); err != nil {
 				return err
-			}
-			// Slow down in steps the peer's liveness window can follow.
-			if now.Sub(started) > 2*time.Second {
-				every = min(probeIdle, max(probeFast, 2*l.lastGap))
 			}
 			tick.Reset(every)
 			continue
@@ -525,6 +556,18 @@ func (b *bond) writer(ctx context.Context, l *lane, started time.Time) error {
 			return err
 		}
 	}
+}
+
+// Send a heartbeat and return the interval to the next one. Slow down in
+// steps the peer's liveness window can follow.
+func (b *bond) heartbeat(l *lane, started, now time.Time) (time.Duration, error) {
+	if err := b.probe(l, started); err != nil {
+		return 0, err
+	}
+	if now.Sub(started) > 2*time.Second {
+		return min(probeIdle, max(probeFast, 2*l.lastGap)), nil
+	}
+	return probeFast, nil
 }
 
 // The client's heartbeat. It carries the requested mode, the bytes received
@@ -553,6 +596,9 @@ func (b *bond) probe(l *lane, started time.Time) error {
 
 // Combine a due receipt and queued data without waiting for another frame.
 func (b *bond) writeBatch(l *lane, frame *packetFrame, out []byte, now time.Time) error {
+	if l.udp.carrying() { // linkbond/5
+		return b.writeDatagrams(l, frame, out, now)
+	}
 	if frame == nil {
 		if frame = l.pull(now); frame == nil {
 			return l.write(out)
@@ -701,7 +747,7 @@ func (b *bond) readFrames(id uint32, l *lane, started time.Time) error {
 				}
 			}
 		case data:
-			if err := b.receive(id, l, seq, payload, kind == dataStriped, in); err != nil {
+			if err := b.receive(id, l, seq, payload, kind == dataStriped, in, true); err != nil {
 				return err
 			}
 			continue
@@ -714,7 +760,7 @@ func (b *bond) readFrames(id uint32, l *lane, started time.Time) error {
 	}
 }
 
-func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *health) error {
+func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *health, dial datagramDialer) error {
 	defer conn.NetConn().Close()
 	stop := context.AfterFunc(ctx, func() { conn.NetConn().Close() })
 	defer stop()
@@ -724,7 +770,7 @@ func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *he
 	}
 	negotiated := conn.ConnectionState().NegotiatedProtocol
 	legacy := negotiated == legacyProtocol
-	if !legacy && negotiated != protocol {
+	if !legacy && negotiated != protocol && negotiated != datagramProtocol {
 		return errors.New("incompatible protocol")
 	}
 	if legacy && !b.server {
@@ -773,10 +819,25 @@ func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *he
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if b.resize != nil {
+		if negotiated == datagramProtocol {
+			b.resize(datagramMTU)
+		} else {
+			b.resize(mtu)
+		}
+	}
+	// linkbond/5: data moves to UDP once the path answers there.
+	if negotiated == datagramProtocol {
+		l.udp = b.openDatagrams(conn, hello[:], id, l, dial)
+	}
 	b.attach(id, peer, l)
 	defer b.detach(id, l)
 	session, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if l.udp != nil {
+		defer l.udp.close()
+		l.udp.start(session)
+	}
 	done := make(chan error, 1)
 	go func() {
 		done <- b.writer(session, l, started)

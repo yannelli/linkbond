@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.15.0
+
+- Carry data over UDP between 1.15 peers. Each direct link keeps its TLS connection for setup and heartbeats and sends traffic in encrypted datagrams. A lost packet is resent on the link that delivers first, so random loss no longer stalls a link and cuts its speed. See the [UDP data path](docs/operations.md#udp-data-path) and the [measurements](PERFORMANCE.md#udp-data-path-in-115).
+- Each link's UDP flow follows the speed and jitter it measures. It slows down for a queue that lasts, not for packets lost at random or the uneven delay of a mobile network.
+- Lower the tunnel MTU from 1380 to 1340 bytes so that a full packet fits mobile networks, which often carry less than 1,500 bytes. If you set a WireGuard MTU for use inside the tunnel, change 1312 to 1280.
+- A link whose UDP traffic is blocked, or that drops full-size datagrams, keeps working over TCP. LinkBond tries UDP again after 1 to 32 seconds. Older peers and Auto SOCKS links always use TCP.
+- **Technical details** shows UDP as a link's transport while its data travels over UDP.
+- Allow incoming UDP 65461 on the server next to TCP 65461, and forward both at home. Without UDP the tunnel keeps working over TCP. Set `LINKBOND_UDP=0` on either end to keep data on TCP.
+- Redundant downloads over a mobile link can be slower than over TCP, about a fifth on our T-Mobile test, in exchange for lower delay. Bonded mode adds up to about 35 ms of delay under load on clean links. Under load in Bonded mode, the pause after a cut link grew from about 0.2 to 0.35 seconds in the lab. `LINKBOND_UDP=0` keeps data on TCP.
+- Upgrade both ends.
+
 ## 1.14.0
 
 - Write consecutive packets of one TCP connection to the tunnel device together when the kernel supports it. In the lab, downloads at 150 Mbps and faster used about a tenth less CPU per GB. See the [measurements](PERFORMANCE.md#cpu-and-random-loss-in-114).

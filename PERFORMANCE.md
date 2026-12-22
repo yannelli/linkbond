@@ -1,5 +1,81 @@
 # LinkBond performance checks
 
+## UDP data path in 1.15
+
+Until 1.14 each path carried its data in one TCP connection, which stalls and cuts its rate on every lost packet. Between 1.15 peers the data travels in encrypted UDP datagrams, and LinkBond resends what is lost without cutting its rate for random loss. The [operations guide](docs/operations.md#udp-data-path) describes it.
+
+### Slate 7 on AT&T and T-Mobile
+
+A Slate 7 used AT&T through a phone with Auto SOCKS and T-Mobile through a Wi-Fi hotspot, with the server on a VPS. Only T-Mobile can use UDP here, because Auto SOCKS links stay on TCP. A test client in a network namespace on the router ran four connections for eight seconds. We switched UDP off and on at the server in alternating order, shown as off → on. The download rows are medians of eight runs, the upload rows of four. This was a build from shortly before the release. Later changes adjusted the jitter estimate, the batching of small datagrams and the fallback check.
+
+| Mode | Direction | Mbps | Range, Mbps | Loaded p50 ms | Loaded p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Bonded | Down | 66.0 → 83.0 | 34–85 → 76–100 | 58 → 48 | 96 → 105 |
+| Bonded | Up | 47.1 → 42.5 | 42–49 → 40–46 | 68 → 69 | 94 → 97 |
+| Redundant | Down | 92.8 → 71.7 | 71–110 → 61–82 | 162 → 110 | 233 → 155 |
+| Redundant | Up | 30.4 → 37.5 | 22–39 → 32–38 | 194 → 66 | 387 → 90 |
+
+UDP made Bonded downloads faster and steadier, and kept delay lower in Redundant mode. Redundant downloads were about a fifth slower, because UDP keeps a shorter queue and a cell tower grants less airtime to a short queue. Set `LINKBOND_UDP=0` if you prefer download speed in Redundant mode.
+
+With the release build, three seven-second downloads measured 62 to 95 Mbps in Bonded and 72 to 88 Mbps in Redundant mode, and uploads 33 to 44 and 32 to 34 Mbps. T-Mobile used directly reached about 220 Mbps in the same session, so a single fast mobile link is still much faster without the tunnel. AT&T alone delivered 10 to 25 Mbps. In six runs with T-Mobile cut for about 3.5 seconds and only pings in the tunnel, the longest gap was 53 to 125 ms in five and 637 ms in one. During a download the gap was 468 ms in Bonded and 208 ms in Redundant mode, one run each. Mobile networks change from minute to minute, so expect other numbers.
+
+### Lab conditions
+
+We used the lab from [1.12](#test-conditions) with the 1.14.0 and 1.15.0 ARM64 release builds in alternating order. Every value is the median of three runs with four iperf3 streams, shown as 1.14.0 → 1.15.0. Loaded delays come from tunnel pings during the transfer.
+
+### Jitter and loss
+
+Both links have the stated impairment in both directions. The jitter is 8 ms on the first link and 15 ms on the second. The bursts come from a Gilbert-Elliott model that loses about 1% of packets in clusters.
+
+| 150/50 pair at 40/70 ms unless noted | Direction | Mbps | CPU s/GB | Loaded p50 ms | Loaded p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Jitter, Bonded | Down | 72.3 → 157.0 | 18.4 → 12.7 | 53 → 85 | 62 → 112 |
+| Jitter, Bonded | Up | 23.9 → 28.6 | 48.9 → 46.5 | 68 → 90 | 78 → 111 |
+| Jitter, Redundant | Down | 107.2 → 126.6 | 17.3 → 16.2 | 147 → 66 | 223 → 86 |
+| 0.5% loss, Bonded | Down | 16.2 → 151.9 | 48.0 → 13.1 | 61 → 69 | 206 → 96 |
+| 1% loss, Bonded | Down | 5.0 → 139.4 | 107.6 → 13.0 | 171 → 62 | 494 → 90 |
+| Loss bursts, about 1%, Bonded | Down | 14.0 → 155.3 | 56.5 → 13.6 | 72 → 67 | 287 → 101 |
+| 0.5% loss, Redundant | Down | 13.2 → 70.1 | 48.3 → 24.6 | 347 → 43 | 1234 → 58 |
+| 0.5% loss, 100/130 ms, Bonded | Down | 2.3 → 96.6 | 152.6 → 16.1 | 154 → 105 | 787 → 163 |
+
+### Clean links
+
+| Links and mode | Direction | Mbps | CPU s/GB | Loaded p50 ms | Loaded p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 150/50, 40/70 ms, Bonded | Down | 163.7 → 170.4 | 12.3 → 12.9 | 64 → 78 | 67 → 98 |
+| 150/50, 40/70 ms, Bonded | Up | 29.6 → 30.2 | 45.6 → 42.7 | 64 → 78 | 76 → 101 |
+| 150/50, 40/70 ms, Balanced | Down | 167.2 → 170.6 | 14.0 → 13.7 | 66 → 78 | 67 → 103 |
+| 150/50, 40/70 ms, Redundant | Down | 130.0 → 130.3 | 14.9 → 15.8 | 192 → 57 | 225 → 90 |
+| 150/50, 40/70 ms, Redundant | Up | 17.4 → 17.4 | 60.3 → 74.0 | 261 → 69 | 507 → 100 |
+| 150/50, 100/130 ms, Bonded | Down | 144.1 → 133.4 | 13.8 → 13.2 | 119 → 112 | 153 → 161 |
+| 150/50, 100/130 ms, Redundant | Down | 121.0 → 121.5 | 15.4 → 16.2 | 194 → 110 | 226 → 158 |
+| 120/120, 8 ms, Bonded | Down | 212.1 → 214.3 | 17.3 → 11.7 | 18 → 30 | 19 → 44 |
+| 120/120, 8 ms, Bonded | Up | 212.5 → 213.7 | 15.6 → 12.7 | 18 → 28 | 19 → 44 |
+| 22/4, Bonded | Down | 17.6 → 21.7 | 60.6 → 55.9 | 86 → 121 | 135 → 170 |
+| 22/4, Bonded | Up | 35.5 → 34.0 | 35.0 → 31.4 | 95 → 105 | 105 → 141 |
+| 500/300, 20/40 ms, Bonded | Down | 514.5 → 674.2 | 7.4 → 4.8 | 28 → 36 | 33 → 45 |
+| 500/300, 20/40 ms, Bonded | Up | 129.4 → 129.9 | 19.7 → 17.3 | 34 → 48 | 41 → 59 |
+| 1000/1000, 4 ms, Bonded | Down | 1766.0 → 1797.1 | 6.7 → 3.0 | 12 → 14 | 12 → 16 |
+| 1000/1000, 4 ms, Bonded | Up | 1763.8 → 1793.8 | 6.4 → 3.3 | 12 → 15 | 12 → 18 |
+
+In Bonded mode UDP lets a short queue stand, so on most clean links the median loaded delay is 2 to 14 ms higher and the 95th percentile up to 36 ms higher. On the 22/4 download the median rose by 35 ms. Redundant mode no longer delays other traffic for a large part of a second. The Bonded download at 100/130 ms was 7% slower and the 22/4 upload 4% slower. Redundant uploads used about a quarter more CPU per GB.
+
+### Link failures in 1.15
+
+Each run lasted nine seconds on the 150/50 pair at 40/70 ms, with tunnel pings every 20 ms. A late reply took over 250 ms. Up to two pings sent as a run ends count as lost.
+
+| Event on the faster link, mode | Load | Mbps | Longest gap ms | Late replies | Lost pings |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Cut for 3.5 s, Bonded | Idle |  | 62 → 36 | 0 → 0 | 2 → 2 |
+| Cut for 3.5 s, Bonded | Download | 80.9 → 93.9 | 206 → 352 | 2 → 9 | 2 → 2 |
+| Cut for 3.5 s, Redundant | Download | 82.4 → 78.2 | 488 → 204 | 177 → 1 | 10 → 3 |
+| Cut for 3.5 s, Redundant, second link Secondary | Download | 82.5 → 77.2 | 265 → 256 | 89 → 12 | 7 → 2 |
+| 30% loss and 150 ms more delay for 4 s, Bonded | Download | 66.4 → 69.4 | 214 → 158 | 2 → 0 | 2 → 2 |
+| 30% loss and 150 ms more delay for 4 s, Redundant, second link Secondary | Download | 87.6 → 76.8 | 302 → 314 | 145 → 20 | 3 → 2 |
+| Three cuts of 1 s, Bonded | Download | 69.8 → 75.3 | 208 → 248 | 3 → 6 | 2 → 2 |
+
+With UDP blocked on the faster link from the start, a download measured 152.4 Mbps, and with UDP blocked two seconds into the transfer 121.8 Mbps. Both kept the session. A 1.14.0 or 1.4.0 peer in either role stayed on TCP. Two 40 MiB transfers completed through an 8.5-second cut with matching SHA-256 hashes between two 1.15.0 peers and with a 1.14.0 peer in either role.
+
 ## CPU and random loss in 1.14
 
 ### Combined writes to the tunnel device
@@ -37,7 +113,7 @@ TCP treats every lost packet as congestion and cuts its sending rate. Each tunne
 | 0.5% | 36.0 | 29.1 | 9.6 | 5.4 |
 | 1% | 18.5 | 16.6 | 7.0 | 3.3 |
 
-Above about 0.3% loss the tunnel is slower than one link used directly. Satellite links in motion and cellular links often lose that much. A data path over UDP that resends lost packets without cutting its rate is in development.
+Above about 0.3% loss the tunnel is slower than one link used directly. Satellite links in motion and cellular links often lose that much. The [UDP data path](#udp-data-path-in-115) in 1.15 removes this limit.
 
 ### Measured and not shipped
 

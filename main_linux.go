@@ -9,11 +9,13 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 )
 
-const version = "1.14.0"
+const version = "1.15.0"
 
 func serve(ctx context.Context) error {
 	dir := os.Getenv("CREDENTIALS_DIRECTORY")
@@ -30,6 +32,23 @@ func serve(ctx context.Context) error {
 	}
 	defer tun.Close()
 	b := newBond(tun, true)
+	var size atomic.Int64
+	b.resize = func(n int) {
+		if size.Swap(int64(n)) != int64(n) {
+			if _, err := command("ip", "link", "set", "dev", tunnel, "mtu", fmt.Sprint(n)); err != nil {
+				log.Print(err)
+			}
+		}
+	}
+	// linkbond/5: datagrams arrive on the TLS port. Without a UDP socket, offer linkbond/4 only.
+	if udp, err := listenDatagrams(ctx, ":"+port); err != nil {
+		log.Print(err)
+		config.NextProtos = slices.DeleteFunc(config.NextProtos, func(p string) bool { return p == datagramProtocol })
+	} else {
+		b.datagrams = udp
+		defer udp.conn.Close()
+		go udp.run()
+	}
 	lc := net.ListenConfig{}
 	lc.SetMultipathTCP(true)
 	listener, err := lc.Listen(ctx, "tcp4", ":"+port)
@@ -58,7 +77,7 @@ func serve(ctx context.Context) error {
 		case slots <- struct{}{}:
 			go func() {
 				defer func() { <-slots }()
-				b.runLane(ctx, tls.Server(raw, config), 0, &health{})
+				b.runLane(ctx, tls.Server(raw, config), 0, &health{}, nil)
 			}()
 		default:
 			raw.Close()

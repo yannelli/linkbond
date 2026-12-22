@@ -191,7 +191,7 @@ EOF
 local_nets=
 for net in $bypass; do local_nets="${local_nets:+$local_nets, }$net"; done
 # Clamp both SYN directions to the tunnel MTU less IPv4 and TCP headers.
-clamp='tcp flags syn tcp option maxseg size set 1340'
+clamp='tcp flags syn tcp option maxseg size set 1300'
 app=$(nft_list -y list table ip linkbond)
 mss_out=
 mss_in=
@@ -217,8 +217,11 @@ while read -r line; do
         'type filter hook input priority -1; policy accept;'|'chain linkbond_prefer {'|'type nat hook prerouting priority -102; policy accept;') ;;
         'iifname "br-lan" '*'tcp dport != 53 ip daddr != { '*' } fib daddr type unicast dnat to ip daddr comment "linkbond-prefer"') current_prefer="$current_prefer;${line%% ip daddr != *}" ;;
         'iifname != "tunbond" meta l4proto udp socket mark & 0x00ff0000 == 0x00080000 ip saddr != { '*' } drop comment "linkbond-ts"') ts_input=tailscale ;;
-        "$forward tcp flags "*'tcp option maxseg size set 1340 comment "linkbond-mss-out"') mss_out=yes ;;
-        "$reply tcp flags "*'tcp option maxseg size set 1340 comment "linkbond-mss-in"') mss_in=yes ;;
+        "$forward tcp flags "*'tcp option maxseg size set 1300 comment "linkbond-mss-out"') mss_out=yes ;;
+        "$reply tcp flags "*'tcp option maxseg size set 1300 comment "linkbond-mss-in"') mss_in=yes ;;
+        # Versions before 1.15 clamped to 1340. Replace their table.
+        "$forward tcp flags "*'tcp option maxseg size set 1340 comment "linkbond-mss-out"') ;;
+        "$reply tcp flags "*'tcp option maxseg size set 1340 comment "linkbond-mss-in"') ;;
         'oifname "tunbond" masquerade comment "linkbond-nat"') nat=yes ;;
         *) fail 'Conflicting object in nft table ip linkbond.' ;;
     esac

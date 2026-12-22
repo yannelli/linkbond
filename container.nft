@@ -6,6 +6,7 @@ table inet linkbond_server {
         iifname "lo" accept
         ct state established,related accept
         iifname "eth0" meta nfproto ipv4 tcp dport 65461 accept
+        iifname "eth0" meta nfproto ipv4 udp dport 65461 accept
         ip protocol icmp icmp type echo-request accept
         meta l4proto ipv6-icmp accept
     }

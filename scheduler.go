@@ -73,14 +73,18 @@ func (b *bond) feedback(id uint32, l *lane, version, received uint64) (uint64, e
 		return 0, errors.New("invalid delivery receipt")
 	}
 	now := time.Now()
-	if received > l.acked {
-		b.rate.observe(now, received-l.acked, true)
+	// A linkbond/5 path also confirms bytes from UDP acknowledgments, so
+	// a receipt counts only what it adds.
+	if received > l.receipted {
+		added := received - l.receipted
+		b.rate.observe(now, added, true)
 		b.target.Store(int64(b.queueTarget()))
-		if l.rate.observe(now, received-l.acked, l.pressed) {
+		if l.rate.observe(now, added, l.pressed) {
 			l.pressed = false
 		}
-		l.pending.confirm(received)
-		l.acked = received
+		l.acked = min(l.assigned, l.acked+added)
+		l.receipted = received
+		l.pending.confirm(l.acked)
 		l.progressAt = now
 		b.wakeSender()
 	} else if now.Sub(l.feedbackAt) > 2*time.Second {
@@ -189,7 +193,7 @@ func (l *lane) congested(now time.Time) bool {
 func (b *bond) trafficTier(now time.Time) linkTier {
 	through := backup
 	for _, l := range b.lanes {
-		if l.stats.tier == backup || !l.available(now) {
+		if l.stats.tier == backup || !l.available(now) || l.failing(now) {
 			continue
 		}
 		if l.stats.tier == primary && !l.congested(now) {
@@ -272,6 +276,13 @@ func (b *bond) choosePath(now time.Time) *lane {
 }
 
 func (l *lane) hasCredit(rtt, lead time.Duration, fastest, limited bool) bool {
+	if l.udp.carrying() { // linkbond/5: the UDP flow's congestion control sets the limit, above the same floors.
+		floor := uint64(128 << 10)
+		if limited {
+			floor = 2 * receiptBytes
+		}
+		return l.assigned-l.acked < max(floor, l.udp.credit(lead))
+	}
 	ms := uint64(rtt/time.Millisecond + lead/time.Millisecond)
 	limit := max(128<<10, max(l.rate.perMS, 1024)*(ms+8)+2*receiptBytes)
 	if limited {

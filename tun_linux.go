@@ -57,12 +57,12 @@ func openTunnel(server bool) (*os.File, error) {
 		}
 		log.Print("TUN without virtio-net headers: ", err)
 	}
-	local, remote := clientIP, serverIP
+	local, remote, size := clientIP, serverIP, datagramMTU
 	if server {
-		local, remote = remote, local
+		local, remote, size = remote, local, mtu
 	}
 	if _, err = command("ip", "addr", "add", local, "peer", remote, "dev", tunnel); err == nil {
-		_, err = command("ip", "link", "set", "dev", tunnel, "mtu", fmt.Sprint(mtu), "up")
+		_, err = command("ip", "link", "set", "dev", tunnel, "mtu", fmt.Sprint(size), "up")
 	}
 	if err != nil {
 		f.Close()

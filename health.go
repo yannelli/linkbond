@@ -19,6 +19,7 @@ type kernelWatch struct {
 	movedAt       time.Time // Acknowledged bytes last advanced, or nothing was outstanding.
 	stalled       bool
 	lossy         bool
+	failing       bool // Heavy loss on a UDP path (linkbond/5).
 	lossAt        time.Time
 	retrans, sent uint32
 	minRTT        time.Duration
@@ -38,6 +39,14 @@ func (l *lane) watch(now time.Time) bool {
 		return false
 	}
 	l.kernel.update(now, k)
+	if l.udp.carrying() {
+		// linkbond/5: the TCP connection carries only heartbeats, which the
+		// peer acknowledges late. UDP acknowledgments show a stall instead.
+		l.kernel.stalled, _ = l.udp.stall(now)
+		var outstanding bool
+		l.kernel.lossy, l.kernel.failing, outstanding = l.udp.health(now)
+		return outstanding || k.unacked > 0
+	}
 	return k.unacked > 0
 }
 
@@ -45,7 +54,7 @@ func (w *kernelWatch) update(now time.Time, k kernelInfo) {
 	if k.acked != w.acked || k.unacked == 0 {
 		w.acked, w.movedAt = k.acked, now
 	}
-	w.minRTT = k.minRTT
+	w.minRTT, w.failing = k.minRTT, false
 	// Two round trips cover a delayed acknowledgment and one fast retransmission.
 	w.stalled = k.unacked > 0 && now.Sub(w.movedAt) > max(60*time.Millisecond, 2*k.minRTT+20*time.Millisecond)
 	if now.Sub(w.lossAt) >= 250*time.Millisecond {
@@ -58,4 +67,9 @@ func (w *kernelWatch) update(now time.Time, k kernelInfo) {
 // Retransmitting more than one segment in fifty is loss, not a full queue.
 func (l *lane) losing(now time.Time) bool {
 	return l.kernel.lossy && now.Sub(l.kernel.lossAt) < 500*time.Millisecond
+}
+
+// Heavy loss: the path answers but should not keep the next priority out.
+func (l *lane) failing(now time.Time) bool {
+	return l.kernel.failing && now.Sub(l.kernel.lossAt) < 500*time.Millisecond
 }

@@ -70,7 +70,7 @@ func identity(dir, peerFile string, server bool) (*tls.Config, error) {
 	if !pool.AppendCertsFromPEM(peer) {
 		return nil, errors.New("invalid paired certificate")
 	}
-	config := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true, NextProtos: []string{protocol, legacyProtocol}}
+	config := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true, NextProtos: protocols()}
 	if server {
 		config.ClientAuth = tls.RequireAndVerifyClientCert
 		config.ClientCAs = pool

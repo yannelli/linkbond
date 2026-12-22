@@ -78,7 +78,7 @@ grep -Fxq 'ip -4 rule add pref 32080 oif tunbond table 32080 protocol 231' "$log
 grep -Fxq 'ip -4 rule add pref 32080 from 0.0.0.0/1 iif br-lan table 32080 protocol 231' "$log"
 grep -Fxq 'ip -4 rule add pref 32080 from 128.0.0.0/1 iif br-lan table 32080 protocol 231' "$log"
 grep -Fxq 'add rule ip linkbond linkbond_nat oifname "tunbond" masquerade comment "linkbond-nat"' "$log"
-[ "$(grep -c 'tcp option maxseg size set 1340' "$log")" -eq 2 ]
+[ "$(grep -c 'tcp option maxseg size set 1300' "$log")" -eq 2 ]
 
 routes_dump="default dev tunbond proto 231 scope link
 $(awk '/^ip -4 route add throw / {print "throw", $6, "proto 231"}' "$log")"
@@ -120,6 +120,15 @@ allow='iifname "br-lan" oifname "tunbond" meta nfproto ipv4 accept comment "link
     policy up ''
     grep -Fxq 'delete table ip linkbond' "$log"
     if grep -q 'linkbond-prefer' "$log"; then exit 1; fi
+)
+
+# An upgrade replaces the clamp of earlier versions.
+(
+    fw_dump="$allow # handle 42"
+    app_dump=$(printf '%s\n' "$app_dump" | sed 's/size set 1300/size set 1340/')
+    policy up
+    grep -Fxq 'delete table ip linkbond' "$log"
+    [ "$(grep -c 'tcp option maxseg size set 1300' "$log")" -eq 2 ]
 )
 
 # A fw4 reload loses just the acceptance rule.

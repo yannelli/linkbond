@@ -350,7 +350,7 @@ func TestBurstFlush(t *testing.T) {
 		t.Helper()
 		in := new(inbound)
 		for _, seq := range seqs {
-			if err := b.receive(1, l, uint64(seq), bytes.Clone(s[seq-1]), true, in); err != nil {
+			if err := b.receive(1, l, uint64(seq), bytes.Clone(s[seq-1]), true, in, true); err != nil {
 				t.Fatal(err)
 			}
 		}
