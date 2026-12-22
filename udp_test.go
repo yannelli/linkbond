@@ -620,6 +620,28 @@ func TestTunnelMTU(t *testing.T) {
 	exchange(2)
 }
 
+func TestTransportNegotiation(t *testing.T) {
+	for _, tc := range []struct{ requested, server, want string }{
+		{"auto", "server", "auto"}, {"tcp", "server", "tcp"},
+		{"speed", "server", "speed"}, {"latency", "server", "latency"},
+		{"speed", "auto", "auto"}, {"latency", "auto", "auto"},
+		{"speed", "tcp", "tcp"}, {"latency", "tcp", "tcp"},
+	} {
+		client, server := tlsPair(t, transportProtocols(tc.requested), transportProtocols(tc.server))
+		for _, conn := range []*tls.Conn{client, server} {
+			if got := transportPolicy(conn.ConnectionState().NegotiatedProtocol); got != tc.want {
+				t.Fatalf("%s with %s: got %s, want %s", tc.requested, tc.server, got, tc.want)
+			}
+		}
+	}
+	t.Setenv("LINKBOND_UDP", "0")
+	for _, policy := range []string{"server", "auto", "speed", "latency"} {
+		if got := transportProtocols(policy); len(got) != 2 || got[0] != protocol || got[1] != legacyProtocol {
+			t.Fatalf("%s ignored LINKBOND_UDP=0: %v", policy, got)
+		}
+	}
+}
+
 func TestMixedVersions(t *testing.T) {
 	for _, c := range []struct {
 		name         string
@@ -804,6 +826,47 @@ func TestDatagramClose(t *testing.T) {
 	}
 	drop()
 	waitFor(t, func() bool { return registered() == 1 })
+}
+
+func TestTransportQueuePolicy(t *testing.T) {
+	b, p, _ := testSender(t)
+	defer p.close()
+	p.tx.cc.jitter = 8000
+	for _, tc := range []struct {
+		protocol string
+		mode     uint64
+		want     time.Duration
+	}{
+		{datagramProtocol, 0, 32 * time.Millisecond}, {datagramProtocol, 1, 64 * time.Millisecond},
+		{speedProtocol, 0, 64 * time.Millisecond}, {latencyProtocol, 1, 20 * time.Millisecond},
+	} {
+		p.state.NegotiatedProtocol, b.active = tc.protocol, tc.mode
+		p.tick(time.Now())
+		if got := p.tx.cc.queueLimit(); got != tc.want {
+			t.Fatalf("%s mode %d: %v, want %v", tc.protocol, tc.mode, got, tc.want)
+		}
+	}
+}
+
+func TestBusyPathStall(t *testing.T) {
+	_, p, _ := testSender(t)
+	defer p.close()
+	now := time.Now()
+	for range 3 * ackEvery {
+		p.record(header+100, nil, now)
+	}
+	if stalled, _ := p.stall(now.Add(55 * time.Millisecond)); stalled {
+		t.Fatal("stalled during a normal round trip")
+	}
+	if stalled, _ := p.stall(now.Add(95 * time.Millisecond)); !stalled {
+		t.Fatal("waited for a probe with three acknowledgment batches outstanding")
+	}
+	last := p.pn.Load()
+	largest, payload := ackFor(t, []ackRange{{1, last}}, last)
+	p.onAck(largest, payload, now.Add(100*time.Millisecond))
+	if stalled, _ := p.stall(now.Add(300 * time.Millisecond)); stalled {
+		t.Fatal("stalled after all data arrived")
+	}
 }
 
 // A lost last datagram is not a stall: the probe after the probe timeout

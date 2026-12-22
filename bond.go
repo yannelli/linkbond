@@ -242,6 +242,19 @@ func (b *bond) sendPackets() error {
 				continue
 			}
 		}
+		// A bulk sender can be waiting for credit while a call needs a
+		// single packet. The bond lock still serializes sequence numbers.
+		if frame.thin && frame.buf[header+9] != 6 {
+			b.mu.Lock()
+			sent := b.active&1 != 0 && len(b.lanes) > 0 && b.stripe(frame, false)
+			if sent && len(b.lanes) > 1 {
+				b.watchProgress()
+			}
+			b.mu.Unlock()
+			if sent {
+				continue
+			}
+		}
 		b.front.push(frame)
 	}
 	b.front.close()
@@ -770,7 +783,8 @@ func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *he
 	}
 	negotiated := conn.ConnectionState().NegotiatedProtocol
 	legacy := negotiated == legacyProtocol
-	if !legacy && negotiated != protocol && negotiated != datagramProtocol {
+	policy := transportPolicy(negotiated)
+	if policy == "" {
 		return errors.New("incompatible protocol")
 	}
 	if legacy && !b.server {
@@ -820,14 +834,14 @@ func (b *bond) runLane(ctx context.Context, conn *tls.Conn, id uint32, stats *he
 		return err
 	}
 	if b.resize != nil {
-		if negotiated == datagramProtocol {
+		if policy != "tcp" {
 			b.resize(datagramMTU)
 		} else {
 			b.resize(mtu)
 		}
 	}
 	// linkbond/5: data moves to UDP once the path answers there.
-	if negotiated == datagramProtocol {
+	if policy != "tcp" {
 		l.udp = b.openDatagrams(conn, hello[:], id, l, dial)
 	}
 	b.attach(id, peer, l)

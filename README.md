@@ -23,11 +23,11 @@ For example, use hotel Wi-Fi and a phone’s cellular connection together. A sin
 | Linux client | The same Linux platforms with systemd, TUN and `iproute2`. Each connection needs a distinct IPv4 address and a default route. |
 | Linux processors | x86-64 (Intel/AMD), ARM64 and ARMv7. The installer picks the binary automatically. |
 
-See the [lab tests](PERFORMANCE.md#queues-ordering-and-failover-in-113) for speed, delay during a transfer and link failures on 150/50 Mbps links. Link speed, delay, packet loss and the server all affect the result. Choose **Hour**, **Day** or **7 days** above the traffic chart to see each link’s uptime, dropouts, delay and traffic, recorded by the router even while the page is closed. The dashboard previews use example data.
+See the [lab tests](PERFORMANCE.md#transport-and-failover-in-116) for speed, delay during a transfer and link failures on 150/50 Mbps links. Link speed, delay, packet loss and the server all affect the result. Choose **Hour**, **Day** or **7 days** above the traffic chart to see each link’s uptime, dropouts, delay and traffic, recorded by the router even while the page is closed. The dashboard previews use example data.
 
 ## How do I set it up?
 
-On a Mac or Linux computer, [download `linkbond-1.15.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.15.0/linkbond-1.15.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
+On a Mac or Linux computer, [download `linkbond-1.16.0.tar.gz`](https://github.com/yannelli/linkbond/releases/download/v1.16.0/linkbond-1.16.0.tar.gz) and extract it. Open a terminal in the extracted folder and run:
 
 ```sh
 sh setup.sh
@@ -97,9 +97,18 @@ Compare the **LinkBond** row with your fastest individual link. Your current mod
 
 On the router, open **Connection settings → General**, choose a mode and click **Apply**. **Apply** saves changes across all tabs and **Cancel** discards them.
 
-To add another server, turn off LinkBond, choose **Add server** and use the new server’s code. Select the server and click **Apply** to switch. A server change reconnects the tunnel. A mode change keeps the current session.
+To add another server, turn off LinkBond, choose **Add server** and use the new server’s code. To rename a paired server or update its IPv4 address, turn off LinkBond, select the server and choose **Edit server → Save server**. This saves that profile immediately and keeps its certificate. Click **Apply** to switch to the selected server. Switching servers reconnects the tunnel.
 
-On Linux, run `sudo linkbond setup` again to see status, switch modes or disconnect. [How routing, quality scores and fallback work](docs/operations.md)
+### Which transport should I choose?
+
+In **General**, choose a bonding mode, then set its **Transport**. You can set all three modes before clicking **Apply**. The client controls both downloads and uploads. On Linux, run `sudo linkbond setup` and choose **Set transport by mode**.
+
+- **Auto** uses UDP when available and adjusts the queue to the active mode. Start here.
+- **TCP only** keeps traffic on TCP. Try it for Redundant if mobile downloads slow down over UDP.
+- **UDP for speed** allows longer queues even when sending redundant copies. Bonded already uses this queue with Auto.
+- **UDP for low latency** limits the queue during busy transfers. This can reduce download speed.
+
+Changing the active transport reconnects the links. **Technical details** shows the policy each server accepted and the transport each link is using. Auto SOCKS links use TCP. [Compatibility and fallback](docs/operations.md#transport-by-mode)
 
 ## How do I set link priorities?
 

@@ -316,12 +316,23 @@ func (l *lane) account(frame *packetFrame, now time.Time) {
 }
 
 // Called with b.mu held. With wait, release it while waiting for a writer or
-// a recovered path, but never send into a replacement session. Without
-// wait, report false when no path has room. The packet gets its sequence
-// only once a path takes it.
+// a recovered path, but never send into a replacement session. The packet
+// gets its sequence only once a path takes it, so a low-rate flow can pass
+// a waiting transfer.
 func (b *bond) stripe(frame *packetFrame, wait bool) bool {
 	now := time.Now()
 	l := b.choosePath(now)
+	// A repair batch consumes credit before the next receipt. Let a
+	// low-rate flow use a free queue slot on a paced link meanwhile.
+	if l == nil && frame.thin {
+		through := b.trafficTier(now)
+		for _, other := range b.lanes {
+			if other.stats.tier <= through && other.udp.carrying() && other.available(now) && len(other.queue) < cap(other.queue)/2 &&
+				(l == nil || other.delay() < l.delay()) {
+				l = other
+			}
+		}
+	}
 	if l == nil {
 		if !wait {
 			return false

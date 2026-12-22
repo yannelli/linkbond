@@ -60,6 +60,39 @@ func TestSmallStripeReceipts(t *testing.T) {
 	}
 }
 
+func TestPacedRepairLeavesRoomForNewTraffic(t *testing.T) {
+	b, p, survivor := testSender(t)
+	defer p.close()
+	now := time.Now()
+	failed := &lane{stats: &health{}, udp: &datagramPath{id: 2}, progressAt: now}
+	b.lanes[2] = failed
+	for i := range cap(survivor.queue) {
+		failed.pending.remember(uint64(i+1)*1200, getFrame(1200))
+	}
+	b.repair(failed, now)
+	if len(survivor.queue) == 0 || len(survivor.queue) == cap(survivor.queue) || failed.pending.used == 0 {
+		t.Fatal("expected a partial batch of repairs")
+	}
+	survivor.assigned = 1 << 20
+	urgent := getFrame(64)
+	urgent.thin = true
+	if !b.stripe(urgent, false) {
+		t.Fatal("a low-rate flow waited behind the repair backlog")
+	}
+	got := 0
+	for len(survivor.queue) > 0 {
+		for len(survivor.queue) > 0 {
+			(<-survivor.queue).release()
+			got++
+		}
+		b.repair(failed, now)
+	}
+	survivor.pending.clear()
+	if got != cap(survivor.queue)+1 || failed.pending.used != 0 {
+		t.Fatalf("lost or repeated a repair: %d frames", got)
+	}
+}
+
 func TestRepairStrandedStripes(t *testing.T) {
 	for _, reason := range []string{"stall", "detach"} {
 		t.Run(reason, func(t *testing.T) {

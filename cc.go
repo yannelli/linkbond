@@ -148,7 +148,8 @@ type congestion struct {
 	jitter      float64 // Mean deviation of the one-way delay in steady rounds, in microseconds.
 	delayMean   float64
 	jitterAt    time.Time
-	deep        bool    // Bonded mode: trade delay for speed on a jittery link.
+	deep        bool // Allow longer queues on a jittery link.
+	lowLatency  bool
 	standing    int     // Rounds in a row with a queue.
 	bw          float64 // Bytes per second.
 	peaks       [ccRounds]float64
@@ -188,7 +189,7 @@ func (c *congestion) reset(rtt time.Duration, known, hint float64) {
 	if jitter == 0 {
 		jitter = 1000
 	}
-	*c = congestion{rtt: c.rtt, oneWayFloor: c.oneWayFloor, jitter: jitter, deep: c.deep, roundQueue: -1, trim: 1}
+	*c = congestion{rtt: c.rtt, oneWayFloor: c.oneWayFloor, jitter: jitter, deep: c.deep, lowLatency: c.lowLatency, roundQueue: -1, trim: 1}
 	if c.rtt.srtt == 0 && rtt > 0 {
 		c.rtt.observe(time.Now(), rtt, 0)
 	}
@@ -351,10 +352,13 @@ func (c *congestion) oneWay(now time.Time, delay int32) {
 
 // The delay that counts as a queue: half of the base round trip, or more on a
 // link whose delay varies by itself. A cell tower grants more airtime to a
-// device with more data waiting, so Bonded mode, which is for speed, lets a
-// queue of up to two base round trips stand there. Redundant mode stops at one.
+// device with more data waiting. Auto uses the deeper queue for Bonded
+// and a shorter one for Redundant. Low latency also limits probe queues.
 func (c *congestion) queueLimit() time.Duration {
 	jitter := time.Duration(c.jitter) * time.Microsecond
+	if c.lowLatency {
+		return max(ccMinQueue, min(c.rtt.base()/2, 3*jitter))
+	}
 	noise := min(c.rtt.base(), 4*jitter)
 	if c.deep {
 		noise = 2 * noise
@@ -366,7 +370,7 @@ func (c *congestion) queueLimit() time.Duration {
 // capacity at once.
 func (c *congestion) limit() time.Duration {
 	limit := c.queueLimit()
-	if c.phase == ccCruise && c.cycle == 0 {
+	if !c.lowLatency && c.phase == ccCruise && c.cycle == 0 {
 		limit += min(ccProbeQueue, time.Duration(16*c.jitter)*time.Microsecond)
 	}
 	return limit

@@ -2,6 +2,7 @@ local uci = require 'uci'
 local json = require 'cjson'
 local M = {}
 local modes = { redundant = true, bonded = true, balanced = true }
+local transports = { auto = true, tcp = true, speed = true, latency = true }
 local priorities = { primary = true, auto = true, secondary = true, backup = true, never = true }
 
 local function valid_link(name)
@@ -203,13 +204,20 @@ function M.get_config()
     local c = uci.cursor()
     local enabled = c:get('linkbond', 'main', 'enabled') == '1'
     local mode = c:get('linkbond', 'main', 'mode')
+    local transport = {}
+    for name in pairs(modes) do
+        local choice = c:get('linkbond', 'main', 'transport_' .. name)
+        transport[name] = transports[choice] and choice or 'auto'
+    end
     local socks_port = c:get('autosocks', 'main', 'port')
     local server, peer = present('server'), present('peer.pem')
     local key, cert = present('key.pem'), present('local.pem')
     local incomplete = server ~= peer or key ~= cert or (server and not key)
     local clients = saved_clients(c)
+    local s = status(enabled)
     return {
         paired = server and peer and key and cert,
+        canEditProfile = type(s.serverAddresses) == 'table',
         setupError = incomplete and 'Some pairing files are missing. Restore your LinkBond backup before continuing.' or '',
         devices = devices(c),
         networks = lan_networks(c),
@@ -224,9 +232,43 @@ function M.get_config()
         client = table.concat(clients, ' '),
         clients = clients,
         mode = modes[mode] and mode or 'redundant',
+        transport = transport,
         profile = saved_profile(c),
-        status = status(enabled)
+        status = s
     }
+end
+
+local function setup_result(proc, failure)
+    local data = proc:stdout_read_all()
+    local ok = proc:wait()
+    local valid, result = pcall(json.decode, data)
+    if ok and valid and type(result) == 'table' then return result end
+    return { error = failure }
+end
+
+function M.set_profile(p)
+    if type(p) ~= 'table' or type(p.profile) ~= 'string' or #p.profile > 32 or not p.profile:match('^[a-z][a-z0-9_-]*$')
+        or type(p.label) ~= 'string' or #p.label > 32 or not p.label:match('^[A-Za-z0-9][A-Za-z0-9 ._-]*$')
+        or not ipv4(p.address) then
+        return { error = 'Check the server name and IPv4 address.' }
+    end
+    if uci.cursor():get('linkbond', 'main', 'enabled') ~= '0' then
+        return { error = 'Turn off LinkBond before editing a server.' }
+    end
+    local s = status(false)
+    if s.state ~= 'off' or type(s.servers) ~= 'table' or type(s.serverAddresses) ~= 'table'
+        or type(s.servers[p.profile]) ~= 'string' or not ipv4(s.serverAddresses[p.profile]) then
+        return { error = 'Wait for the router to load the server list and try again.' }
+    end
+    local label, address = s.servers[p.profile], s.serverAddresses[p.profile]
+    if (p.oldLabel ~= nil and p.oldLabel ~= label) or (p.oldAddress ~= nil and p.oldAddress ~= address) then
+        return { error = 'This server changed. Cancel and open it again.' }
+    end
+    local proc = ngx.pipe.spawn({ '/usr/bin/linkbond', 'router-profile' }, { stdout_read_timeout = 17000 })
+    local request = json.encode({ profile = p.profile, label = p.label, address = p.address,
+        oldLabel = label, oldAddress = address }) .. '\n'
+    if not proc or not proc:write(request) then return { error = 'Could not send the change. Try again.' } end
+    return setup_result(proc, 'Could not confirm the change. Reload this page and check the server.')
 end
 
 function M.pair(p)
@@ -244,11 +286,7 @@ function M.pair(p)
     if not proc then return { error = 'Could not start pairing. Reload the page and try again.' } end
     local request = json.encode({ code = p.code, label = p.label or '' }) .. '\n'
     if not proc:write(request) then return { error = 'Could not send the code. Try again.' } end
-    local data = proc:stdout_read_all()
-    local ok = proc:wait()
-    local valid, result = pcall(json.decode, data)
-    if ok and valid and type(result) == 'table' then return result end
-    return { error = 'Could not confirm pairing. Reload this page and check the server.' }
+    return setup_result(proc, 'Could not confirm pairing. Reload this page and check the server.')
 end
 
 function M.set_config(p)
@@ -261,6 +299,14 @@ function M.set_config(p)
         or (p.wireguard ~= nil and type(p.wireguard) ~= 'boolean')
         or (p.vpnFallback ~= nil and p.vpnFallback ~= 'wan' and p.vpnFallback ~= 'block') then
         return { error = 'Check the VPN routing settings.' }
+    end
+    if p.transport ~= nil then
+        if type(p.transport) ~= 'table' then return { error = 'Check the transport settings.' } end
+        for mode, choice in pairs(p.transport) do
+            if not modes[mode] or not transports[choice] then
+                return { error = 'Choose a valid transport for each bonding mode.' }
+            end
+        end
     end
     local encoded, socks
     if p.priorities ~= nil then
@@ -312,6 +358,11 @@ function M.set_config(p)
     if not save_links(c, 'socks_links', socks) then
         return { error = 'Could not save Auto SOCKS links.' }
     end
+    for mode, choice in pairs(p.transport or {}) do
+        if not c:set('linkbond', 'main', 'transport_' .. mode, choice) then
+            return { error = 'Could not save transport settings.' }
+        end
+    end
     if not c:set('linkbond', 'main', 'enabled', p.enabled and '1' or '0')
         or (p.mode and not c:set('linkbond', 'main', 'mode', p.mode))
         or (profile and not c:set('linkbond', 'main', 'profile', profile))
@@ -321,7 +372,8 @@ function M.set_config(p)
         or not c:commit('linkbond') then
         return { error = 'Could not save LinkBond settings.' }
     end
-    return { ok = true, clients = clients, tailscale = p.tailscale, wireguard = p.wireguard, vpnFallback = p.vpnFallback, socksLinks = p.socksLinks }
+    return { ok = true, clients = clients, transport = p.transport, tailscale = p.tailscale,
+        wireguard = p.wireguard, vpnFallback = p.vpnFallback, socksLinks = p.socksLinks }
 end
 
 local function active_status()
@@ -363,6 +415,9 @@ function M.speed(p)
         or current.server ~= s.server or current.mode ~= s.mode or saved.mode ~= config.mode then return changed end
     if data and data:match('^busy%s*$') then
         return {ok = false, stop = true, message = 'Another test or setup is running. Try again later.'}
+    end
+    if data and data:match('^rate%-limited%s*$') then
+        return {ok = false, stop = true, keepResults = true, message = 'Cloudflare paused speed tests for this connection. Try again later.'}
     end
     local rate = tonumber(data)
     if not ok or not rate or rate <= 0 then return {ok = false, message = 'Could not measure this transfer.'} end

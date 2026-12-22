@@ -41,6 +41,9 @@ func TestSpeedMeasurements(t *testing.T) {
 				if r.Method != "GET" || r.URL.Path != "/__down" || err != nil {
 					return nil, errors.New("unexpected download request")
 				}
+				if n > 10_000_000 && n%10_000_000 != 0 {
+					t.Errorf("unsupported download size %d", n)
+				}
 				size = n
 				body = io.LimitReader(zeroPayload{}, n)
 			}
@@ -118,8 +121,9 @@ func TestSpeedRejectsInvalidSamples(t *testing.T) {
 		probe := speedTransport(func(*http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 		})
-		if err := speedTransfer(t.Context(), probe, false, 8); err == nil {
-			t.Fatalf("accepted %+v", tc)
+		err := speedTransfer(t.Context(), probe, false, 8)
+		if err == nil || errors.Is(err, errSpeedLimited) != (tc.status == 429) {
+			t.Fatalf("unexpected result for %+v: %v", tc, err)
 		}
 	}
 }

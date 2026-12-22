@@ -4,6 +4,15 @@ const modeHelp = {
   bonded: 'Splits traffic across connections to favor speed.',
   redundant: 'Uses more data to send a copy over each active connection for reliability.'
 }
+const transports = { auto: 'Auto', tcp: 'TCP only', speed: 'UDP for speed', latency: 'UDP for low latency' }
+const transportLabel = mode => 'Transport for ' + modes[mode].split(' ')[0]
+const transportHelp = {
+  auto: 'Uses UDP when available and falls back to TCP, including on Auto SOCKS links.',
+  tcp: 'Uses TCP for both downloads and uploads, even when UDP is available.',
+  speed: 'Allows longer queues on mobile links and falls back to TCP if UDP is unavailable.',
+  latency: 'Keeps queues short to reduce delay and falls back to TCP if UDP is unavailable.'
+}
+const transportSaveError = 'Transport settings were not saved. Update LinkBond on the router and reload this page.'
 const priorities = { primary: 'Primary', auto: 'Automatic', secondary: 'Secondary', backup: 'Backup', never: 'Never' }
 const priorityHelp = {
   auto: 'Uses Secondary for modems and tethering, Primary for other links.',
@@ -213,7 +222,7 @@ function savedClients(config) {
 function saved(config) {
   const { mode, profile } = config
   const clients = savedClients(config).join(' ')
-  return { scoped: !!clients, clients, mode, profile, priorityChanges: null, socksChanges: null, vpnChanges: null }
+  return { scoped: !!clients, clients, mode, profile, transportChanges: null, priorityChanges: null, socksChanges: null, vpnChanges: null }
 }
 
 const clientList = settings => settings.clients ? settings.clients.split(' ') : []
@@ -248,6 +257,16 @@ function newClient(text, clients, networks) {
   if (other) return { error: other.entry === range.entry ? range.entry + ' is already selected.' : range.entry + ' overlaps ' + other.entry + '.' }
   if (clients.length >= maxClients) return { error: 'Choose up to ' + maxClients + ' devices and networks.' }
   return { entry: range.entry }
+}
+
+function canEditProfile(config, profile) {
+  const s = config.status
+  return config.canEditProfile === true && config.paired === true && !config.setupError && !config.enabled && s.state === 'off' &&
+    s.servers && typeof s.servers[profile] === 'string' && s.serverAddresses && typeof s.serverAddresses[profile] === 'string'
+}
+
+function supportsTransport(config) {
+  return config.transport && Object.keys(modes).every(mode => transports[config.transport[mode]])
 }
 
 function supportsSocks(config) {
@@ -459,7 +478,7 @@ module.exports = {
   data() {
     return {
       config: null, unavailable: false, draft: null, pending: '', notice: '', result: '', tab: 'general',
-      adding: false, setup: false, waiting: '', history: [], hover: null, timer: null, generation: 0,
+      adding: false, editing: null, setup: false, waiting: '', history: [], hover: null, timer: null, generation: 0,
       speedOpen: false, speedDevice: '', speed: null, clientError: '',
       range: 'minute', series: 'rtt', stored: null, storedError: '', storedAt: 0, storedToken: 0, storedHover: null
     }
@@ -473,7 +492,7 @@ module.exports = {
   methods: {
     request(method, params) {
       return window.$request('call', ['sid', 'linkbond', method, params], {
-        timeout: method === 'pair' ? 20000 : 12000, isCancel: false
+        timeout: method === 'pair' || method === 'set_profile' ? 20000 : 12000, isCancel: false
       })
     },
     stopPolling() {
@@ -524,8 +543,9 @@ module.exports = {
         }
         const vpnChanged = config.tailscale !== old.tailscale || config.wireguard !== old.wireguard || config.vpnFallback !== old.vpnFallback
         const socksChanged = !sameLinks(config.socksLinks, old.socksLinks)
-        if ((vpnChanged || socksChanged) && this.notice === savedNotice) this.notice = ''
-        const changed = !sameSession || config.enabled !== old.enabled || config.profile !== old.profile ||
+        const transportChanged = !sameLinks(config.transport, old.transport)
+        if ((vpnChanged || socksChanged || transportChanged) && this.notice === savedNotice) this.notice = ''
+        const changed = !sameSession || transportChanged || config.enabled !== old.enabled || config.profile !== old.profile ||
           config.client !== old.client || config.mode !== old.mode || vpnChanged || socksChanged || !sameLinks(config.priorities, old.priorities)
         if (changed || s.state !== previous.state) this.invalidateResult()
         if ((this.speed || this.speedDevice) && (changed || !online.includes(s.state) || s.mode !== previous.mode || !sameSpeedPaths(s, previous))) {
@@ -585,23 +605,23 @@ module.exports = {
       this.result = ''
       this.clientError = ''
     },
+    validServerName(label, profile) {
+      const servers = this.config.status.servers || {}
+      if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$/.test(label)) {
+        this.notice = 'Start the name with a letter or number. Use up to 32 letters, numbers, spaces, dots, hyphens or underscores.'
+      } else if (Object.entries(servers).some(([id, name]) => id !== profile && name.trim().toLowerCase() === label.toLowerCase())) {
+        this.notice = 'That name is already in use. Choose another name.'
+      } else return true
+      this.focus('label')
+      return false
+    },
     async pair() {
       if (this.unavailable || this.pending || this.waiting || this.config.enabled || this.config.setupError) return
       const first = this.config.paired === false
       if (!first && !(this.adding && this.config.paired === true)) return
       const label = this.$refs.label.value.trim() || (first ? 'My server' : '')
       const code = this.$refs.code.value.trim()
-      const names = Object.values(this.config.status.servers || {})
-      if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$/.test(label)) {
-        this.notice = 'Start the name with a letter or number. Use up to 32 letters, numbers, spaces, dots, hyphens or underscores.'
-        this.focus('label')
-        return
-      }
-      if (names.some(name => name.toLowerCase() === label.toLowerCase())) {
-        this.notice = 'That name is already in use. Choose another name.'
-        this.focus('label')
-        return
-      }
+      if (!this.validServerName(label)) return
       if (!/^LB1-[A-Za-z0-9_-]{48}$/.test(code)) {
         this.notice = 'Paste all 52 characters of the code, including LB1-.'
         this.focus('code')
@@ -634,6 +654,56 @@ module.exports = {
         }
       }
     },
+    editProfile(profile) {
+      if (this.unavailable || this.pending || this.waiting || !canEditProfile(this.config, profile)) return
+      const { servers, serverAddresses } = this.config.status
+      const label = servers[profile], address = serverAddresses[profile]
+      this.editing = { profile, label, address, oldLabel: label, oldAddress: address }
+      this.notice = ''
+      this.focus('label')
+    },
+    profileError() {
+      const { profile, oldLabel, oldAddress } = this.editing
+      if (this.config.enabled) return 'Turn off LinkBond before editing a server.'
+      if (!canEditProfile(this.config, profile)) return 'Wait for the router to load the server list and try again.'
+      const { servers, serverAddresses } = this.config.status
+      if (oldLabel !== servers[profile] || oldAddress !== serverAddresses[profile]) return 'This server changed. Cancel and open it again.'
+      return ''
+    },
+    async saveProfile() {
+      if (!this.editing || this.unavailable || this.pending || this.profileError()) return
+      const { profile, oldLabel, oldAddress } = this.editing
+      const label = this.editing.label.trim(), address = this.editing.address.trim()
+      if (label === oldLabel && address === oldAddress) return
+      if (!this.validServerName(label, profile)) return
+      const invalid = ipv4(address) === null
+      if (invalid || Object.entries(this.config.status.serverAddresses).some(([id, ip]) => id !== profile && ip === address)) {
+        this.notice = invalid ? 'Enter the server’s IPv4 address.' : 'That IPv4 address is already in use.'
+        this.focus('address')
+        return
+      }
+      this.stopPolling()
+      const generation = this.generation
+      this.pending = 'set_profile'
+      this.notice = ''
+      const failure = 'Could not confirm the change. Check the server and try again.'
+      try {
+        const result = await this.request('set_profile', { profile, label, address, oldLabel, oldAddress })
+        if (generation !== this.generation) return
+        if (result.ok && result.profile === profile) {
+          this.editing = null
+          this.notice = 'Server saved.'
+          this.focus('linkbond-server')
+        } else this.notice = result.error || failure
+      } catch {
+        if (generation === this.generation) this.notice = failure
+      } finally {
+        if (generation === this.generation) {
+          this.pending = ''
+          this.refresh()
+        }
+      }
+    },
     addClient(settings) {
       const result = newClient((settings.entry || '').trim(), clientList(settings), this.config.networks || [])
       this.tab = 'general'
@@ -653,6 +723,10 @@ module.exports = {
         settings = this.draft
       }
       const clients = settings.scoped ? clientList(settings) : []
+      if (settings.transportChanges && !supportsTransport(this.config)) {
+        this.notice = transportSaveError
+        return
+      }
       if (settings.vpnChanges && !supportsVPN(this.config)) {
         this.notice = vpnSaveError
         return
@@ -668,6 +742,7 @@ module.exports = {
       const changes = { enabled, client: clients.join(' '), mode: settings.mode, ...settings.vpnChanges }
       if (supportsClients(this.config)) changes.clients = clients
       if (action === 'apply' || enabled) changes.profile = settings.profile
+      if (settings.transportChanges) changes.transport = settings.transportChanges
       if (settings.priorityChanges) changes.priorities = editedLinks(this.config.priorities, settings.priorityChanges, 'primary')
       if (settings.socksChanges) changes.socksLinks = editedLinks(this.config.socksLinks, settings.socksChanges, false)
       if (!testing && settings.scoped && !clients.length) {
@@ -689,12 +764,16 @@ module.exports = {
           if (result.ok) this.setup = false
         } else if (result.ok && changes.clients && (entriesOf(result.clients) || [null]).join(' ') !== changes.client) {
           this.notice = clientsSaveError
+        } else if (result.ok && changes.transport && !sameLinks(changes.transport, result.transport)) {
+          this.notice = transportSaveError
         } else if (result.ok && changes.socksLinks && !sameLinks(changes.socksLinks, result.socksLinks)) {
           this.notice = socksSaveError
         } else if (result.ok && settings.vpnChanges && Object.keys(settings.vpnChanges).some(key => result[key] !== changes[key])) {
           this.notice = vpnSaveError
         } else if (result.ok) {
-          Object.assign(this.config, changes)
+          Object.assign(this.config, changes.transport ? {
+            ...changes, transport: { ...this.config.transport, ...changes.transport }
+          } : changes)
           this.draft = null
           if (!enabled) this.setup = false
           if (action === 'apply') this.notice = savedNotice
@@ -713,6 +792,31 @@ module.exports = {
           if (action === 'toggle' && !this.notice) this.focus('heading')
         }
       }
+    },
+    profileForm(h) {
+      const edit = this.editing, busy = !!this.pending
+      const error = this.profileError()
+      const unchanged = edit.label.trim() === edit.oldLabel && edit.address.trim() === edit.oldAddress
+      const input = (name, title) => field(h, 'linkbond-' + name, title, h('input', {
+        class: 'el-input__inner', ref: name,
+        attrs: { id: 'linkbond-' + name, disabled: busy, autocomplete: 'off', autocapitalize: 'off', spellcheck: false },
+        domProps: { value: edit[name] }, on: { input: event => { edit[name] = event.target.value; this.notice = '' } }
+      }))
+      return h('div', { on: { keydown: event => {
+        if (event.key === 'Enter' && event.target.tagName === 'INPUT') this.saveProfile()
+      } } }, [
+        h('h2', { class: 'lb-title lb-large' }, 'Edit server'),
+        h('div', { class: 'lb-grid lb-gap' }, [input('label', 'Server name'), input('address', 'Server IPv4 address')]),
+        h('div', { attrs: { role: 'alert' }, class: { 'lb-alert': !!(error || this.notice) } }, error || this.notice),
+        h('div', { class: 'lb-row lb-rule lb-save' }, [
+          button(h, 'Save server', () => this.saveProfile(), busy || !!error || unchanged, true, busy),
+          button(h, 'Cancel', () => {
+            this.editing = null
+            this.notice = ''
+            this.focus('linkbond-server')
+          }, busy)
+        ])
+      ])
     },
     pairForm(h, first) {
       const busy = !!this.pending
@@ -762,7 +866,7 @@ module.exports = {
             const result = await this.request('speed', { device: row.device, direction, since, profile })
             if (this.speed !== run) return
             if (result.stop) {
-              run.rows = []
+              if (!result.keepResults) run.rows = []
               run.message = result.message
               return
             }
@@ -1029,7 +1133,13 @@ module.exports = {
       const busy = !!this.pending
       const start = this.setup && !enabled
       const switching = enabled && settings.profile !== profile
-      const help = enabled && !switching && paired ? 'Turn off LinkBond to add a server.' : null
+      const { mode, transportChanges } = settings
+      const choice = supportsTransport(this.config) && { ...this.config.transport, ...transportChanges }[mode]
+      const reconnect = enabled && choice && choice !== this.config.transport[this.config.mode]
+      const changeTransport = value => this.edit({ transportChanges: changedFields(transportChanges, mode, value, this.config.transport[mode]) })
+      const help = enabled && !switching && paired ?
+        (this.config.canEditProfile ? 'Turn off LinkBond to add or edit a server.' : 'Turn off LinkBond to add a server.') : null
+      const editable = !start && !this.waiting && selected && canEditProfile(this.config, settings.profile)
       const title = start ? heading('Choose how to connect') : h('h2', { class: 'lb-title' }, 'Connection settings')
       const add = () => {
         this.adding = true
@@ -1038,9 +1148,13 @@ module.exports = {
       }
       const general = h('div', [
         h('div', { class: 'lb-grid' }, [
-          select(h, 'linkbond-server', 'Server', selected ? settings.profile : '',
-            selected ? servers : { '': 'Choose a server', ...servers }, profile => this.edit({ profile }), busy, help),
+          h('div', [
+            select(h, 'linkbond-server', 'Server', selected ? settings.profile : '',
+              selected ? servers : { '': 'Choose a server', ...servers }, profile => this.edit({ profile }), busy, help),
+            editable ? h('div', { class: 'lb-note' }, [button(h, 'Edit server', () => this.editProfile(settings.profile), busy)]) : null
+          ]),
           select(h, 'linkbond-mode', 'Bonding mode', settings.mode, modes, mode => this.edit({ mode }), busy, modeHelp[settings.mode]),
+          choice ? select(h, 'linkbond-transport', transportLabel(mode), choice, transports, changeTransport, busy, transportHelp[choice]) : null,
           h('div', { key: 'linkbond-scope', attrs: { role: 'radiogroup', 'aria-labelledby': 'linkbond-scope', 'aria-describedby': 'linkbond-scope-note' } }, [
             h('div', { class: 'lb-field' }, [h('label', { attrs: { id: 'linkbond-scope' } }, 'Devices')]),
             ...Object.entries({ all: 'All main LAN devices', selected: 'Selected devices and networks' }).map(([value, text]) =>
@@ -1061,7 +1175,8 @@ module.exports = {
         this.waiting ? h('div', { class: 'lb-gap', attrs: { role: 'status' } }, 'Paired. Waiting for the router to load the new server…') : null,
         h('div', { attrs: { role: 'status' }, class: { 'lb-alert': !!this.notice } }, this.notice),
         start || this.draft ? h('div', { class: 'lb-row lb-rule lb-save' }, [
-          start ? null : muted(h, switching ? 'Switching servers reconnects LinkBond and changes your public IPv4 address.' : 'Unsaved changes'),
+          start ? null : muted(h, switching ? 'Switching servers reconnects LinkBond and changes your public IPv4 address.' :
+            reconnect ? 'Changing the transport reconnects affected links.' : 'Unsaved changes'),
           button(h, start ? 'Turn on LinkBond' : 'Apply', () => this.submit(start ? 'toggle' : 'apply', start || enabled, settings),
             busy || !selected || (start && !!this.waiting), true, this.pending === (start ? 'toggle' : 'apply')),
           button(h, start ? 'Finish later' : 'Cancel', () => {
@@ -1320,7 +1435,7 @@ module.exports = {
         const state = excluded ? 'Never' : !p.online ? 'Offline · Retrying…' : p.standby ? 'Standby' : 'Online'
         const device = p.name.startsWith('modem') ? 'modem' : p.name === 'tethering' || p.name === 'wwan' ? p.name : 'wan'
         const priority = priorities[p.effectivePriority || p.priority]
-        const info = [priority, p.autoSocks && 'Auto SOCKS', p.online && p.isp].filter(Boolean).join(' · ')
+        const info = [priority, p.autoSocks && 'Auto SOCKS', p.online && p.isp, p.online && p.transportPolicy && transport(p)].filter(Boolean).join(' · ')
         return h('div', { class: 'lb-rule lb-link', key: p.device }, [
           h('div', { class: 'lb-header' }, [h('strong', [icon(h, device), linkName(p.name)]),
             h('span', [dot(h, color), state])]),
@@ -1334,13 +1449,18 @@ module.exports = {
         ])
       }
       const metric = (label, value) => h('div', { class: 'lb-header' }, [muted(h, label), h('span', value)])
+      const choice = this.config.transport && this.config.transport[this.config.mode]
       const transport = p => {
-        if (p.autoSocks) return p.online ? 'Auto SOCKS · TCP' : 'Auto SOCKS · Offline'
-        return p.online ? (p.udp ? 'UDP' : p.mptcp ? 'MPTCP' : 'TCP fallback') : 'Offline'
+        if (!p.online) return 'Offline'
+        if (p.udp) return 'UDP'
+        const fallback = p.transportPolicy ? (choice || p.transportPolicy) !== 'tcp' : !p.mptcp && !p.autoSocks
+        if (p.mptcp && !p.autoSocks) return fallback ? 'MPTCP (TCP fallback)' : 'MPTCP'
+        return fallback ? 'TCP fallback' : 'TCP'
       }
       const details = p => h('div', { key: p.device }, [
         h('strong', linkName(p.name) + ' · ' + p.device),
-        metric('Transport', transport(p)),
+        metric('Transport', (p.autoSocks ? 'Auto SOCKS · ' : '') + transport(p)),
+        p.online && p.transportPolicy ? metric('Effective policy', transports[p.transportPolicy]) : null,
         metric('RTT', latency(p, 'rtt')), metric('Jitter', latency(p, 'jitter')),
         metric('Skipped copies', p.drops.toLocaleString()), metric('Reconnects', p.reconnects.toLocaleString()),
         metric('Voice quality (MOS)', mos(p, ' / 4.5'))
@@ -1365,6 +1485,7 @@ module.exports = {
           h('summary', 'Technical details'),
           h('div', { class: 'lb-grid lb-gap' }, [h('div', [
             h('strong', 'Session'), metric('Server IPv4', s.server), metric('Active mode', modes[s.mode]),
+            choice ? metric(transportLabel(this.config.mode), transports[choice]) : null,
             metric('Download duplicates', s.duplicates.toLocaleString()), metric('Upload duplicates', s.remoteDuplicates.toLocaleString()),
             h('div', { class: 'lb-note' }, s.message)
           ]), ...included.map(details)])
@@ -1391,6 +1512,7 @@ module.exports = {
       ['Pair server', 'Choose settings', 'Test connection'].map((text, i) => h('li', {
         attrs: { 'aria-current': i + 1 === step ? 'step' : null }
       }, [h('b', i + 1 < step ? '✓' : String(i + 1)), text])))) : null
+    if (this.editing) return page(card('profile', this.profileForm(h)))
     if (first || this.adding) return page(progress, card('pair', this.pairForm(h, first)))
     const controls = step === 2 ? null : card('connection', this.controls(h, settings, servers, selected, heading))
     if (setupError) return page(controls)

@@ -21,6 +21,8 @@ const (
 	speedSampleDuration       = 3 * time.Second
 )
 
+var errSpeedLimited = errors.New("speed test rate limited")
+
 type zeroPayload struct{}
 
 func (zeroPayload) Read(p []byte) (int, error) {
@@ -48,6 +50,9 @@ func speedTransfer(ctx context.Context, transport http.RoundTripper, upload bool
 		return err
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusTooManyRequests {
+		return errSpeedLimited
+	}
 	if res.StatusCode != http.StatusOK || res.Header.Get("Content-Encoding") != "" {
 		return errors.New("unexpected speed test response")
 	}
@@ -103,6 +108,11 @@ func speedStream(ctx context.Context, transport http.RoundTripper, upload bool, 
 	for time.Since(start) < speedSampleDuration && sample.bytes < budget {
 		// Aim for a second per request without waiting for slower streams.
 		size := min(max(16_000, rate), speedMaxRequest, budget-sample.bytes)
+		// Cloudflare rejects some arbitrary download sizes above 10 MB with HTTP 403.
+		const chunk = 10_000_000
+		if !upload && size > chunk {
+			size -= size % chunk
+		}
 		before := time.Now()
 		if err := speedTransfer(ctx, transport, upload, size); err != nil {
 			return sample, err
@@ -177,6 +187,10 @@ func routerSpeed(ctx context.Context, device, direction string) error {
 	}
 	defer transport.CloseIdleConnections()
 	rate, err := measureSpeed(ctx, transport, direction == "upload")
+	if errors.Is(err, errSpeedLimited) {
+		fmt.Println("rate-limited")
+		return nil
+	}
 	if err != nil {
 		return err
 	}

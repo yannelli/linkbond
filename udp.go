@@ -25,6 +25,8 @@ import (
 // Datagram: token (8) | packet number (8) | AES-256-GCM of LinkBond frames.
 const (
 	datagramProtocol  = "linkbond/5"
+	speedProtocol     = "linkbond/5-speed"
+	latencyProtocol   = "linkbond/5-latency"
 	datagramLabel     = "linkbond/5 udp"
 	datagramHeader    = 16
 	datagramTag       = 16
@@ -54,13 +56,40 @@ const (
 
 var errNoPeer = errors.New("no UDP address for the peer yet")
 
-// The client offers linkbond/5 first and the server prefers it. With
-// LINKBOND_UDP=0 a build negotiates linkbond/4 and behaves like 1.13.
+// The server prefers a requested queue policy. A 1.15 peer understands
+// plain linkbond/5 and uses its existing mode-dependent policy instead.
 func protocols() []string {
-	if os.Getenv("LINKBOND_UDP") == "0" {
+	return transportProtocols("auto")
+}
+
+func transportProtocols(policy string) []string {
+	if os.Getenv("LINKBOND_UDP") == "0" || policy == "tcp" {
 		return []string{protocol, legacyProtocol}
 	}
-	return []string{datagramProtocol, protocol, legacyProtocol}
+	base := []string{datagramProtocol, protocol, legacyProtocol}
+	switch policy {
+	case "server":
+		return append([]string{speedProtocol, latencyProtocol}, base...)
+	case "speed":
+		return append([]string{speedProtocol}, base...)
+	case "latency":
+		return append([]string{latencyProtocol}, base...)
+	}
+	return base
+}
+
+func transportPolicy(negotiated string) string {
+	switch negotiated {
+	case speedProtocol:
+		return "speed"
+	case latencyProtocol:
+		return "latency"
+	case datagramProtocol:
+		return "auto"
+	case protocol, legacyProtocol:
+		return "tcp"
+	}
+	return ""
 }
 
 // Opens a client's UDP socket for one path, bound like its TCP connection.
@@ -835,20 +864,21 @@ func (p *datagramPath) timeout() time.Duration {
 	return (c.rtt.srtt + max(4*c.rtt.rttvar, c.rtt.srtt/2) + 2*ackDelay) << min(p.tx.pto, 6)
 }
 
-// The path is stalled while nothing comes back for two round trips plus
-// 20 ms and the acknowledgment delay, as the kernel check judges a TCP
-// connection, and a probe sent after a probe timeout also went unanswered
-// for a round trip. The probe tells a lost last datagram, which is common
-// when little data flows, from a link that stopped. Returns how long the
-// writer should wait before its next datagram: one per probe timeout, so an
-// outage fills the lane's queue as a stalled TCP connection would. A wait
-// of zero or less means one may go now.
+// A busy path already has several acknowledgments due. On a quiet path
+// wait for an unanswered probe so a lost last datagram is not a stall.
 func (p *datagramPath) stall(now time.Time) (bool, time.Duration) {
 	p.tx.Lock()
 	defer p.tx.Unlock()
+	return p.stallLocked(now)
+}
+
+func (p *datagramPath) stallLocked(now time.Time) (bool, time.Duration) {
 	c := &p.tx.cc
-	if p.tx.count == 0 || p.tx.pto == 0 || now.Sub(p.tx.probedAt) <= c.rtt.srtt+ackDelay+20*time.Millisecond ||
-		now.Sub(p.tx.progressAt) <= max(60*time.Millisecond, 2*c.smoothed()+20*time.Millisecond+ackDelay) {
+	silence := now.Sub(p.tx.progressAt)
+	busy := p.tx.count >= 3*ackEvery && silence > max(60*time.Millisecond, c.rtt.srtt+max(2*c.rtt.rttvar, 2*ackDelay))
+	unanswered := p.tx.pto > 0 && now.Sub(p.tx.probedAt) > c.rtt.srtt+ackDelay+20*time.Millisecond &&
+		silence > max(60*time.Millisecond, 2*c.smoothed()+20*time.Millisecond+ackDelay)
+	if p.tx.count == 0 || (!busy && !unanswered) {
 		return false, 0
 	}
 	c.stalled(now)
@@ -896,8 +926,10 @@ func (b *bond) copyPath(through linkTier) bool {
 // by the writer.
 func (p *datagramPath) wait() {
 	for p.carrying() && !p.ended() {
-		stalled, wait := p.stall(time.Now())
+		p.tx.Lock()
+		stalled, wait := p.stallLocked(time.Now())
 		if stalled {
+			p.tx.Unlock()
 			if wait <= 0 {
 				return // One datagram per probe timeout, even with a full window.
 			}
@@ -905,7 +937,6 @@ func (p *datagramPath) wait() {
 			time.Sleep(min(wait, udpBusyTick))
 			continue
 		}
-		p.tx.Lock()
 		// The ring must hold every datagram in flight.
 		full := float64(p.tx.cc.inflight) >= p.tx.cc.window() || p.tx.count >= sentRing-datagramBatchSize
 		p.tx.Unlock()
@@ -1189,7 +1220,8 @@ func (p *datagramPath) tick(now time.Time) time.Duration {
 		return time.Hour
 	}
 	c := &p.tx.cc
-	c.deep = bonded
+	c.deep = p.state.NegotiatedProtocol == speedProtocol || (bonded && p.state.NegotiatedProtocol != latencyProtocol)
+	c.lowLatency = p.state.NegotiatedProtocol == latencyProtocol
 	if p.tx.count > 0 {
 		lost = p.detectLoss(now, lost)
 		silent := now.Sub(p.tx.progressAt)

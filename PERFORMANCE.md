@@ -1,5 +1,47 @@
 # LinkBond performance checks
 
+## Transport and failover in 1.16
+
+### Loaded failover and throughput
+
+We compared the 1.15.0 and 1.16.0 ARM64 builds in the [Linux lab](#test-conditions). Two virtual WANs ran at 150/20 and 50/15 Mbps with round trips of 40 and 70 ms. We used four parallel TCP streams. The table shows medians of three runs per version, 1.15 → 1.16, with Auto transport. CPU is the combined process time on both ends per delivered GB. The jitter test added 8 and 15 ms of variation. Some trials shared a VM with other tests, so small differences can reflect scheduling.
+
+| Scenario | Mbps | CPU s/GB | Loaded p95 ms |
+| --- | ---: | ---: | ---: |
+| Bonded download | 168.4 → 162.7 | 8.08 → 7.91 | 102 → 102 |
+| Bonded upload | 29.9 → 29.9 | 19.26 → 20.02 | 105 → 110 |
+| Bonded download with jitter | 155.2 → 148.0 | 7.91 → 7.80 | 117 → 111 |
+| Bonded download at 80/110 ms | 153.5 → 150.1 | 7.95 → 7.97 | 143 → 158 |
+| Redundant download | 130.3 → 129.9 | 9.56 → 9.25 | 84 → 80 |
+| Bonded download with a cut, both Primary | 83.8 → 92.3 | 10.29 → 9.44 | 232 → 138 |
+| Bonded download with a cut, second link on Backup | 80.6 → 79.5 | 9.24 → 8.84 | 232 → 196 |
+
+Two seconds into each nine-second cut test, we dropped all traffic on the faster WAN for 3.5 seconds. We sent a ping every 20 ms and measured the longest interval between replies in each run. With two Primary links, the median gap fell from **315 to 72 ms** (1.16 range 68 to 122 ms). With Backup it fell from **435 to 184 ms** (128 to 217 ms). These are gaps in replies during a download. They do not measure how long every application paused.
+
+On clean links, 1.16 traded some download speed for faster recovery. Median server TUN transmit drops went from 37 to 24 at 40/70 ms and from 99 to 1,014 at 80/110 ms. The counts cover a full transfer and include packets that TCP can retransmit.
+
+The increase at 80/110 ms did not repeat in 20 more eight-second downloads. We rotated the order of four settings over five rounds. On Auto, median drops were 458 in 1.15 and 451 in 1.16, with speeds of 145.4 and 149.3 Mbps. On 1.16, UDP for low latency measured 435 drops and 143.7 Mbps. TCP only had the fewest drops (10) and lowest loaded p95 (113 ms versus 159 ms for Auto), at 141.7 Mbps. The range was wide: 1.16 Auto dropped 336 to 1,510 packets per run.
+
+### Recovery and compatibility
+
+All 142 lab cases completed, covering 156 measurements including separate uploads and downloads. Both paths were online at the end of every two-path tunnel test. With UDP blocked on the first WAN, the second kept using UDP. Downloads measured 142.9 Mbps with the block in place at startup and 122.7 Mbps with the block added during the transfer. Mixed 1.4 and 1.14 peers used TCP. A 1.15 peer used Auto for a speed request.
+
+We also sent 40 MiB in each direction with two 1.16 peers and with 1.15 in each role. All six transfers matched their SHA-256 checksums after an 8.5-second outage on one WAN, with both paths back in the original session.
+
+### Choosing a transport
+
+On the 40/70 ms pair, Bonded with low latency measured 166.9 Mbps and 87 ms loaded p95, compared with 167.2 Mbps and 97 ms for speed. On the jittery pair, Redundant with UDP for speed measured 125.4 Mbps and 77 ms, compared with 92.3 Mbps and 222 ms for TCP only and 59.5 Mbps and 95 ms for UDP for low latency. Each result is the median of three downloads. The shorter queue can cost throughput without improving measured delay. [Compare transports on your links](README.md#which-transport-should-i-choose).
+
+### Slate 7 on one mobile WAN
+
+Only the T-Mobile hotspot had a route during this check. We selected an isolated LAN client and verified its public IPv4 exit on both servers. We switched the VPS connection between Bonded with UDP for speed, Redundant with TCP only and Balanced with UDP for low latency. All three kept the same session. Switching to the home server changed the exit. Both servers carried traffic over UDP and TCP.
+
+In one four-stream HTTPS download comparison on the release build, the hotspot delivered 194 Mbps directly, 119 Mbps through the VPS and 147 Mbps through the home server, then 200 Mbps directly. Both tunnels used Bonded with UDP for speed. A separate VPS run measured 130 Mbps. The tunnel still cost speed on a single fast cellular connection. The tests used different exits and could reach different Cloudflare locations. We did not have a second physical WAN to measure aggregation or a live cut.
+
+### Speed test calibration
+
+In an isolated ARM64 Linux VM, the release binary used four concurrent HTTPS connections per direction to a local responder. With 1 ms delay each way, a 2.5 Gbps link measured 2.38 Gbps in each direction and a 25 Mbps link measured 23.6 Mbps down and 23.8 Mbps up. Both used the intended source address. These numbers check the test itself, not tunnel capacity.
+
 ## UDP data path in 1.15
 
 Until 1.14 each path carried its data in one TCP connection, which stalls and cuts its rate on every lost packet. Between 1.15 peers the data travels in encrypted UDP datagrams, and LinkBond resends what is lost without cutting its rate for random loss. The [operations guide](docs/operations.md#udp-data-path) describes it.
@@ -15,7 +57,7 @@ A Slate 7 used AT&T through a phone with Auto SOCKS and T-Mobile through a Wi-Fi
 | Redundant | Down | 92.8 → 71.7 | 71–110 → 61–82 | 162 → 110 | 233 → 155 |
 | Redundant | Up | 30.4 → 37.5 | 22–39 → 32–38 | 194 → 66 | 387 → 90 |
 
-UDP made Bonded downloads faster and steadier, and kept delay lower in Redundant mode. Redundant downloads were about a fifth slower, because UDP keeps a shorter queue and a cell tower grants less airtime to a short queue. Set `LINKBOND_UDP=0` if you prefer download speed in Redundant mode.
+UDP made Bonded downloads faster and steadier, and kept delay lower in Redundant mode. Redundant downloads were about a fifth slower, because UDP keeps a shorter queue and a cell tower grants less airtime to a short queue. Starting in 1.16, [choose TCP only for Redundant](README.md#which-transport-should-i-choose) to compare speeds without disabling UDP for other modes.
 
 With the release build, three seven-second downloads measured 62 to 95 Mbps in Bonded and 72 to 88 Mbps in Redundant mode, and uploads 33 to 44 and 32 to 34 Mbps. T-Mobile used directly reached about 220 Mbps in the same session, so a single fast mobile link is still much faster without the tunnel. AT&T alone delivered 10 to 25 Mbps. In six runs with T-Mobile cut for about 3.5 seconds and only pings in the tunnel, the longest gap was 53 to 125 ms in five and 637 ms in one. During a download the gap was 468 ms in Bonded and 208 ms in Redundant mode, one run each. Mobile networks change from minute to minute, so expect other numbers.
 

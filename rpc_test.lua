@@ -31,9 +31,18 @@ local code = 'LB1-' .. string.rep('a_', 24)
 local status = { state = 'single', profile = 'vps', server = '203.0.113.10', updated = os.time(), since = 1 }
 package.preload.cjson = function()
     return {
-        encode = function(p) assert(p.code == code and p.label == 'Office'); return 'request' end,
+        encode = function(p)
+            if p.profile then
+                assert(p.profile == 'home' and p.label == 'House' and p.address == '192.0.2.9')
+                assert(p.oldLabel == 'Home' and p.oldAddress == '192.0.2.2')
+                return 'profile'
+            end
+            assert(p.code == code and p.label == 'Office')
+            return 'request'
+        end,
         decode = function(data)
             if data == 'status' then return status end
+            if data == 'saved' then return {ok = true, profile = 'home'} end
             assert(data == 'paired')
             return {ok = true, profile = 'vps'}
         end
@@ -59,12 +68,14 @@ ngx = { pipe = { spawn = function(argv)
     calls = calls + 1
     local test = argv[1] == '/usr/bin/curl'
     local speed = argv[2] == 'router-speed'
+    local profile = argv[2] == 'router-profile'
     if speed then speed_args = table.concat(argv, ' ')
-    elseif not test then assert(#argv == 2 and argv[2] == 'router-pair') end
+    elseif not test then assert(#argv == 2 and argv[1] == '/usr/bin/linkbond' and (profile or argv[2] == 'router-pair')) end
     return {
-        write = function(_, data) assert(data == 'request\n'); return #data end,
+        write = function(_, data) assert(data == (profile and 'profile\n' or 'request\n')); return #data end,
         stdout_read_all = function()
             if speed then return speed_output end
+            if profile then return 'saved' end
             return test and '203.0.113.10' or 'paired'
         end,
         wait = function()
@@ -80,6 +91,11 @@ assert(cfg.client == '' and #cfg.clients == 0 and #cfg.networks == 1 and cfg.net
 assert(not next(cfg.priorities) and table.concat(cfg.links, ' ') == 'wan secondwan')
 assert(cfg.hasAutoSocks == false and not next(cfg.socksLinks))
 assert(cfg.tailscale == false and cfg.wireguard == false and cfg.vpnFallback == 'wan')
+assert(cfg.transport.balanced == 'auto' and cfg.transport.bonded == 'auto' and cfg.transport.redundant == 'auto')
+for _, invalid in ipairs({false, 'tcp', {'auto'}, {single = 'tcp'}, {balanced = true}, {bonded = 'udp'},
+        {balanced = 'speed', redundant = ''}, {redundant = 'latency', other = 'auto'}}) do
+    assert(rpc.set_config({enabled = false, client = '192.0.2.10', transport = invalid}).error and writes == 0)
+end
 for _, invalid in ipairs({{tailscale = '1'}, {wireguard = 0}, {tailscale = true, wireguard = {}},
         {vpnFallback = false}, {tailscale = true, wireguard = true, vpnFallback = 'allow'}}) do
     invalid.enabled, invalid.client, invalid.priorities = false, '192.0.2.10', {wan = 'backup'}
@@ -143,6 +159,17 @@ assert(rpc.set_config({enabled = false, client = '', vpnFallback = 'wan'}).ok)
 assert(values.tailscale == '0' and values.wireguard == '1' and values.vpn_fallback == 'wan')
 assert(rpc.set_config({enabled = false, client = '', wireguard = false}).ok)
 assert(values.wireguard == '0')
+result = rpc.set_config({enabled = false, client = '', transport = {balanced = 'latency', bonded = 'speed', redundant = 'tcp'}})
+assert(result.ok and result.transport.balanced == 'latency' and result.transport.bonded == 'speed' and result.transport.redundant == 'tcp')
+assert(values.transport_balanced == 'latency' and values.transport_bonded == 'speed' and values.transport_redundant == 'tcp')
+result = rpc.set_config({enabled = false, client = '', transport = {balanced = 'auto'}})
+assert(result.ok and result.transport.balanced == 'auto' and result.transport.bonded == nil)
+assert(save(nil).ok and values.transport_balanced == 'auto')
+cfg = rpc.get_config()
+assert(cfg.transport.balanced == 'auto' and cfg.transport.bonded == 'speed' and cfg.transport.redundant == 'tcp')
+values.transport_redundant = 'unsupported'
+assert(rpc.get_config().transport.redundant == 'auto')
+values.transport_redundant = nil
 local function scope(enable, clients, client)
     return rpc.set_config({enabled = enable, client = client or '', clients = clients})
 end
@@ -189,7 +216,27 @@ local pair = {code = code, label = 'Office'}
 assert(rpc.pair(pair).error and calls == 0)
 enabled = '0'
 assert(rpc.pair(pair).ok and calls == 1)
-paired, enabled = true, '1'
+local edit = {profile = 'home', label = 'House', address = '192.0.2.9'}
+assert(not rpc.get_config().canEditProfile and rpc.set_profile(edit).error)
+paired = true
+status.servers = {vps = 'Office', home = 'Home'}
+status.serverAddresses = {vps = '203.0.113.10', home = '192.0.2.2'}
+assert(rpc.set_profile(edit).error)
+status.state, status.updated = 'off', os.time() - 20
+assert(not rpc.get_config().canEditProfile and rpc.set_profile(edit).error)
+status.updated, enabled = os.time(), '1'
+assert(rpc.set_profile(edit).error)
+enabled = '0'
+for key, value in pairs({label = '-bad', address = '192.0.2.09', profile = '../home', oldLabel = 'Stale', oldAddress = '192.0.2.1'}) do
+    local old = edit[key]
+    edit[key] = value
+    assert(rpc.set_profile(edit).error)
+    edit[key] = old
+end
+assert(rpc.set_profile({profile = 'missing', label = 'House', address = '192.0.2.9'}).error and calls == 1)
+local saved_writes = writes
+assert(rpc.get_config().canEditProfile and rpc.set_profile(edit).profile == 'home' and calls == 2 and writes == saved_writes)
+status.state, enabled = 'single', '1'
 assert(rpc.get_config().paired and rpc.test().ok)
 status.server = '203.0.113.11'
 assert(not rpc.test().ok)
@@ -217,6 +264,9 @@ enabled, speed_output = '1', '3456000\n'
 assert(speed('eth0', 'download').bytesPerSecond == 3456000)
 assert(speed_args == '/usr/bin/linkbond router-speed eth0 download')
 assert(speed('tunbond', 'upload').ok and speed_args == '/usr/bin/linkbond router-speed tunbond upload')
+speed_output = 'rate-limited\n'
+local limited = speed('tunbond', 'download')
+assert(limited.stop and limited.keepResults and limited.message:match('Cloudflare'))
 speed_output = 'busy\n'
 assert(speed('eth0', 'upload').stop)
 speed_output = ''
@@ -263,4 +313,4 @@ views['/var/run/linkbond-history-week.json'] = 'partial'
 assert(rpc.history({range = 'day'}).error and rpc.history({range = 'week'}).error)
 views['/var/run/linkbond-history-week.json'] = 'truncated'
 assert(rpc.history({range = 'week'}).error == 'Could not read the connection history.')
-print('Router pairing, lease filtering, device lists, priorities, Auto SOCKS, VPN settings, connection, speed tests and history passed.')
+print('Router pairing, server edits, lease filtering, device lists, transport, priorities, Auto SOCKS, VPN settings, connection, speed tests and history passed.')

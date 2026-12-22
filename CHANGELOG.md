@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.16.0
+
+- Choose **Auto**, **TCP only**, **UDP for speed** or **UDP for low latency** separately for Balanced, Bonded and Redundant. Use **Connection settings → General** on the router or **Set transport by mode** on Linux. The client controls both directions. [Compatibility and fallback](docs/operations.md#transport-by-mode)
+- Edit a paired server’s name or IPv4 address on the disconnected router without pairing again. **Technical details** shows the negotiated transport policy and the active transport.
+- Detect a busy UDP path that stops responding sooner. Send retries in smaller batches and let low-rate packets through during recovery. [Measurements](PERFORMANCE.md#transport-and-failover-in-116)
+- Fix intermittent speed-test failures from rejected download sizes. Stop on a Cloudflare rate limit and keep completed measurements.
+- Upgrade the server first, then the client. Existing settings default to Auto. Reload the router dashboard after upgrading.
+
 ## 1.15.0
 
 - Carry data over UDP between 1.15 peers. Each direct link keeps its TLS connection for setup and heartbeats and sends traffic in encrypted datagrams. A lost packet is resent on the link that delivers first, so random loss no longer stalls a link and cuts its speed. See the [UDP data path](docs/operations.md#udp-data-path) and the [measurements](PERFORMANCE.md#udp-data-path-in-115).

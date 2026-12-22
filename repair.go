@@ -160,8 +160,18 @@ func (b *bond) repair(from *lane, now time.Time) {
 			return
 		}
 	}
+	// A failed fast path can have hundreds of packets in flight. Feed
+	// a paced survivor one progress interval at a time so new flows and
+	// their replies can still enter its queue between repair batches.
+	limit := cap(target.queue)
+	if target.udp.carrying() && from.udp != nil && b.lanes[from.udp.id] == from {
+		limit = min(limit, max(16, int(target.udp.perMS.Load()*uint64(progressInterval/time.Millisecond)/datagramMTU)))
+	}
 	for w.used > 0 {
 		if record := w.items[w.first]; !record.moved {
+			if len(target.queue) >= limit {
+				return
+			}
 			select {
 			case target.queue <- record.frame.retain():
 				target.account(record.frame, now)

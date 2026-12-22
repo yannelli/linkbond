@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -63,6 +64,7 @@ type pathReport struct {
 	Online            bool    `json:"online"`
 	MPTCP             bool    `json:"mptcp"`
 	UDP               bool    `json:"udp,omitempty"` // Data leaves over UDP (linkbond/5).
+	TransportPolicy   string  `json:"transportPolicy,omitempty"`
 	AutoSocks         bool    `json:"autoSocks,omitempty"`
 	RTT               float64 `json:"rtt"`
 	Jitter            float64 `json:"jitter"`
@@ -84,6 +86,7 @@ type report struct {
 	Profile          string            `json:"profile"`
 	Scope            []string          `json:"scope,omitempty"`
 	Servers          map[string]string `json:"servers"`
+	ServerAddresses  map[string]string `json:"serverAddresses"`
 	Since            int64             `json:"since"`
 	Duplicates       uint64            `json:"duplicates"`
 	RemoteDuplicates uint64            `json:"remoteDuplicates"`
@@ -106,6 +109,7 @@ type settings struct {
 	mode       string
 	profile    string
 	priorities map[string]string
+	transports map[string]string
 	vpn        routerVPN
 	socks      autoSocks
 }
@@ -122,12 +126,16 @@ func readSettings(host bool) (settings, error) {
 		if err == nil {
 			s.priorities, err = readPriorities(priorityFile)
 		}
+		if err == nil {
+			s.transports, err = readTransports(transportFile)
+		}
 		return s, err
 	}
 	raw, err := command("uci", "-q", "show", "linkbond.main")
 	if err != nil {
 		return s, err
 	}
+	s.transports = make(map[string]string)
 	var client string
 	var clients []string
 	listed := false
@@ -144,6 +152,11 @@ func readSettings(host bool) (settings, error) {
 			clients, listed = strings.Fields(strings.ReplaceAll(v, "'", " ")), true
 		case "linkbond.main.mode":
 			s.mode = v
+		case "linkbond.main.transport_balanced", "linkbond.main.transport_bonded", "linkbond.main.transport_redundant":
+			if !validTransport(v) {
+				return s, errors.New("choose a valid transport for each mode")
+			}
+			s.transports[strings.TrimPrefix(k, "linkbond.main.transport_")] = v
 		case "linkbond.main.profile":
 			s.profile = v
 		case "linkbond.main.tailscale":
@@ -287,15 +300,18 @@ func (s settings) discover(w *routerWatch) ([]uplink, string, error) {
 
 type path struct {
 	uplink
-	stats  health
-	isp    ispCache
-	last   sample
-	ctx    context.Context
-	cancel context.CancelFunc
+	transport string
+	stats     health
+	isp       ispCache
+	last      sample
+	ctx       context.Context
+	cancel    context.CancelFunc
 }
 
 func (p *path) connect(ctx context.Context, b *bond, server string, config *tls.Config) {
 	address := net.JoinHostPort(server, port)
+	config = config.Clone()
+	config.NextProtos = transportProtocols(p.transport)
 	var raw net.Conn
 	pause := 250 * time.Millisecond
 	for ctx.Err() == nil {
@@ -403,6 +419,7 @@ type session struct {
 	last          sample
 	since         int64
 	routed        bool
+	switchUntil   time.Time
 	autoRedundant bool
 	fault         chan error
 }
@@ -432,6 +449,7 @@ func (s *session) close() {
 
 func (s *session) reconcile(ctx context.Context, links []uplink, desired settings, config *tls.Config, server string) error {
 	priorities := desired.priorities
+	transport := cmp.Or(desired.transports[desired.mode], "auto")
 	pending := make(map[string]uplink)
 	direct := make([]uplink, 0, len(links))
 	for _, wan := range links {
@@ -444,7 +462,11 @@ func (s *session) reconcile(ctx context.Context, links []uplink, desired setting
 		}
 	}
 	for device, p := range s.paths {
-		if p.uplink != pending[device] {
+		if p.uplink != pending[device] || p.transport != transport {
+			if s.routed && p.uplink == pending[device] && p.stats.online.Load() {
+				// Keep selected devices routed through tunbond during renegotiation.
+				s.switchUntil = time.Now().Add(4 * time.Second)
+			}
 			p.cancel()
 			delete(s.paths, device)
 		}
@@ -458,7 +480,7 @@ func (s *session) reconcile(ctx context.Context, links []uplink, desired setting
 		p := s.paths[wan.Device]
 		if p == nil {
 			pc, cancel := context.WithCancel(ctx)
-			p = &path{uplink: wan, ctx: pc, cancel: cancel}
+			p = &path{uplink: wan, transport: transport, ctx: pc, cancel: cancel}
 			s.paths[wan.Device] = p
 			go p.connect(pc, s.b, server, config)
 		}
@@ -523,8 +545,12 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 	through := s.b.trafficTier(now)
 	for _, p := range s.paths {
 		snapshot := p.snapshot()
-		if l := s.b.lanes[uint32(p.Index)]; l != nil {
+		if l := s.b.lanes[uint32(p.Index)]; l != nil && l.stats == &p.stats {
 			snapshot.UDP = l.udp.carrying()
+			snapshot.TransportPolicy = "tcp"
+			if l.udp != nil {
+				snapshot.TransportPolicy = transportPolicy(l.udp.state.NegotiatedProtocol)
+			}
 		}
 		snapshot.Priority = priorityFor(desired.priorities, p.Name)
 		snapshot.EffectivePriority = effectivePriority(p.Name, snapshot.Priority)
@@ -550,7 +576,8 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 	if active {
 		r.Mode = "bonded"
 	}
-	if quality.online+standby.online == 0 {
+	switching := s.routed && now.Before(s.switchUntil) && quality.online+standby.online == 0
+	if quality.online+standby.online == 0 && !switching {
 		if s.routed {
 			if err := desired.route(r.Server, false); err != nil {
 				return err
@@ -581,6 +608,11 @@ func (s *session) update(ctx context.Context, links []uplink, desired settings, 
 			r.Scope = []string{"all"}
 		}
 	}
+	if switching {
+		r.State, r.Message = "connecting", "Applying the new transport setting."
+		return nil
+	}
+	s.switchUntil = time.Time{}
 	if pending {
 		r.State = "switching"
 		r.Message = "Waiting for the server to confirm the new mode."
@@ -616,8 +648,10 @@ func manage(ctx context.Context, servers map[string]serverProfile, host bool) er
 		defer watch.close()
 	}
 	labels := make(map[string]string)
+	addresses := make(map[string]string)
 	for id, server := range servers {
 		labels[id] = server.Label
+		addresses[id] = server.Address
 	}
 	recorder := openHistory(host)
 	defer recorder.close()
@@ -681,7 +715,7 @@ func manage(ctx context.Context, servers map[string]serverProfile, host bool) er
 		}
 		server, paired := servers[desired.profile]
 		r := report{State: "off", Mode: "redundant", Server: server.Address,
-			Profile: desired.profile, Servers: labels, Paths: []pathReport{}}
+			Profile: desired.profile, Servers: labels, ServerAddresses: addresses, Paths: []pathReport{}}
 		if err == nil && desired.enabled && !paired {
 			err = errors.New("Choose a paired LinkBond server.")
 		}

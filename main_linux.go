@@ -9,13 +9,12 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
 )
 
-const version = "1.15.0"
+const version = "1.16.0"
 
 func serve(ctx context.Context) error {
 	dir := os.Getenv("CREDENTIALS_DIRECTORY")
@@ -43,7 +42,7 @@ func serve(ctx context.Context) error {
 	// linkbond/5: datagrams arrive on the TLS port. Without a UDP socket, offer linkbond/4 only.
 	if udp, err := listenDatagrams(ctx, ":"+port); err != nil {
 		log.Print(err)
-		config.NextProtos = slices.DeleteFunc(config.NextProtos, func(p string) bool { return p == datagramProtocol })
+		config.NextProtos = transportProtocols("tcp")
 	} else {
 		b.datagrams = udp
 		defer udp.conn.Close()
@@ -107,6 +106,8 @@ func run(ctx context.Context) error {
 		return showStatus()
 	case "router-pair":
 		return routerPair(ctx)
+	case "router-profile":
+		return routerProfile()
 	case "router-vpn-cleanup":
 		return (routerVPN{}).sync(false)
 	case "client-cleanup":

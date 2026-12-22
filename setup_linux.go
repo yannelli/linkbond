@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -196,6 +197,56 @@ func (w wizard) setPriority(file string, links []uplink) error {
 		return err
 	}
 	w.line("Saved %s for %s.", priorityLabel(priority, effectivePriority(name, priority)), name)
+	return nil
+}
+
+func (w wizard) setTransport(file string) error {
+	transports, err := readTransports(file)
+	if err != nil {
+		return err
+	}
+	var options []string
+	for _, mode := range transportModes {
+		options = append(options, fmt.Sprintf("%-11s  %s", mode, cmp.Or(transports[mode], "auto")))
+	}
+	w.title("Manage", "Transport by mode")
+	w.line("Changing the active mode's transport reconnects affected links.")
+	pick, err := w.choice("Choose a mode", "1", options...)
+	if err != nil {
+		return err
+	}
+	i, _ := strconv.Atoi(pick)
+	mode := transportModes[i-1]
+	current := cmp.Or(transports[mode], "auto")
+	initial := strconv.Itoa(slices.Index(transportChoices, current) + 1)
+	w.line("If UDP is unavailable, LinkBond uses TCP.")
+	w.line("On a 1.15 server, both UDP options use Auto.")
+	pick, err = w.choice("Transport: "+mode, initial,
+		"Auto                  Use UDP when available.",
+		"TCP only              Use TCP in both directions.",
+		"UDP for speed         Allow longer queues on mobile links.",
+		"UDP for low latency   Keep queues short to reduce delay.")
+	if err != nil {
+		return err
+	}
+	i, _ = strconv.Atoi(pick)
+	value := transportChoices[i-1]
+	if value == current {
+		return nil
+	}
+	if value == "auto" {
+		delete(transports, mode)
+	} else {
+		transports[mode] = value
+	}
+	data, err := json.Marshal(transports)
+	if err != nil {
+		return err
+	}
+	if err = writeAtomic(file, data, 0600); err != nil {
+		return err
+	}
+	w.line("Saved %s for %s mode.", value, mode)
 	return nil
 }
 
@@ -457,6 +508,15 @@ func (p pathReport) status() string {
 		if p.ISP != "" {
 			text += " · " + p.ISP
 		}
+		if p.TransportPolicy != "" {
+			if p.UDP {
+				text += " · UDP (" + p.TransportPolicy + ")"
+			} else if p.TransportPolicy == "tcp" {
+				text += " · TCP"
+			} else {
+				text += " · TCP fallback"
+			}
+		}
 		if p.Standby {
 			text += " · standby"
 		}
@@ -500,7 +560,7 @@ func (w wizard) manage(role string) error {
 	}
 	options := []string{"Show status", action, "Update from this copy and restart"}
 	if role == "client" {
-		options = append(options, "Choose a connection mode", "Set link priorities")
+		options = append(options, "Choose a connection mode", "Set link priorities", "Set transport by mode")
 	} else {
 		options = append(options, "Retry an interrupted pairing with the same device")
 	}
@@ -549,6 +609,8 @@ func (w wizard) manage(role string) error {
 			return err
 		}
 		return w.setPriority(priorityFile, links)
+	case "6":
+		return w.setTransport(transportFile)
 	}
 	return w.start(role)
 }

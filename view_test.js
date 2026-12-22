@@ -47,6 +47,10 @@ function dashboard(t, config = fresh) {
           this.checkboxes[data.attrs.id] = data
           this.actions[data.attrs.id] = checked => data.on.change({ target: { checked } })
         }
+        if (tag === 'input' && data.domProps && 'value' in data.domProps) {
+          this.fields[data.attrs.id] = data.domProps
+          this.actions[data.attrs.id] = value => data.on.input({ target: { value } })
+        }
         if (tag === 'select') {
           this.fields[data.attrs.id] = data.attrs
           this.actions[data.attrs.id] = value => data.on.change({ target: { value } })
@@ -149,6 +153,79 @@ test('adding a uniquely named server while off keeps the saved selection', async
   assert.equal(vm.config.profile, 'vps')
   assert.equal(vm.draft, null)
   assert.match(vm.text(), /Server added/)
+})
+
+const editable = { ...off, canEditProfile: true, status: { ...off.status, servers: { vps: 'Office', home: 'Home' },
+  serverAddresses: { vps: '192.0.2.1', home: '192.0.2.2' } } }
+
+test('server edits require a fresh OFF status with paired addresses and current RPC support', async t => {
+  const vm = dashboard(t, editable)
+  for (const config of [off, { ...editable, enabled: true }, { ...editable, canEditProfile: undefined },
+    { ...editable, status: off.status }, { ...editable, status: { ...editable.status, state: 'single' } }]) {
+    vm.config = config
+    assert.doesNotMatch(vm.text(), /Edit server/)
+  }
+  vm.config = editable
+  vm.text()
+  vm.actions['Edit server']()
+  vm.text()
+  vm.actions['linkbond-label']('Branch')
+  for (const config of [{ ...editable, enabled: true }, off,
+    { ...editable, status: { ...editable.status, serverAddresses: { vps: '192.0.2.3' } } }]) {
+    vm.nextConfig = config
+    await vm.refresh()
+    vm.text()
+    assert.equal(vm.buttons['Save server'].props.disabled, true)
+    assert.equal(vm.fields['linkbond-label'].value, 'Branch')
+    await vm.actions['Save server']()
+  }
+  assert.equal(vm.calls.length, 0)
+  vm.actions.Cancel()
+  assert.equal(vm.editing, null)
+})
+
+test('editing another server preserves pending settings and the saved selection through polls, errors and reload', async t => {
+  const vm = dashboard(t, editable)
+  vm.text()
+  vm.actions['linkbond-server']('home')
+  vm.edit({ mode: 'balanced', entry: '192.0.2.70' })
+  const draft = vm.draft
+  vm.text()
+  vm.actions['Edit server']()
+  vm.text()
+  assert.equal(vm.fields['linkbond-label'].value, 'Home')
+  assert.equal(vm.fields['linkbond-address'].value, '192.0.2.2')
+  assert.equal(vm.buttons['Save server'].props.disabled, true)
+  for (const [label, address] of [['OFFICE', '192.0.2.9'], ['-bad', '192.0.2.9'], ['House', '192.0.2.1'], ['House', '192.0.2.09']]) {
+    vm.actions['linkbond-label'](label)
+    vm.actions['linkbond-address'](address)
+    await vm.actions['Save server']()
+  }
+  assert.equal(vm.calls.length, 0)
+  vm.actions['linkbond-address']('192.0.2.9')
+  await vm.refresh()
+  vm.reply = { error: 'Setup is already open.' }
+  await vm.actions['Save server']()
+  assert.match(vm.text(), /Setup is already open/)
+  assert.equal(vm.fields['linkbond-address'].value, '192.0.2.9')
+  vm.reply = { ok: true, profile: 'home' }
+  vm.nextConfig = { ...off, status: { state: 'off' } }
+  await vm.actions['Save server']()
+  assert.deepEqual(vm.calls[1], { method: 'set_profile', params: { profile: 'home', label: 'House', address: '192.0.2.9',
+    oldLabel: 'Home', oldAddress: '192.0.2.2' } })
+  assert.match(vm.text(), /Waiting for the server list/)
+  vm.nextConfig = { ...editable, status: { ...editable.status, servers: { vps: 'Office', home: 'House' },
+    serverAddresses: { vps: '192.0.2.1', home: '192.0.2.9' } } }
+  await vm.refresh()
+  assert.match(vm.text(), /Server saved/)
+  assert.equal(vm.config.profile, 'vps')
+  assert.equal(vm.draft, draft)
+  vm.actions['Edit server']()
+  vm.text()
+  assert.equal(vm.fields['linkbond-label'].value, 'House')
+  assert.equal(vm.fields['linkbond-address'].value, '192.0.2.9')
+  vm.actions.Cancel()
+  assert.equal(vm.draft, draft)
 })
 
 test('settings tabs share a draft and return to General for a missing device', async t => {
@@ -272,6 +349,63 @@ test('a device list holds up to 64 entries and an older router RPC never silentl
   await vm.actions.Apply()
   assert.deepEqual(vm.calls[1].params, { enabled: false, client: '192.0.2.21', mode: 'redundant', profile: 'vps' })
   assert.match(vm.text(), /Settings saved/)
+})
+
+const transport = { balanced: 'auto', bonded: 'speed', redundant: 'tcp' }
+
+test('transport follows the selected mode and saves edits across modes, tabs and polling', async t => {
+  const vm = dashboard(t, { ...off, mode: 'balanced', transport })
+  assert.match(vm.text(), /Transport for Balanced.*Uses UDP when available/)
+  vm.actions['linkbond-transport']('latency')
+  assert.match(vm.text(), /Keeps queues short/)
+  vm.actions['linkbond-mode']('bonded')
+  assert.match(vm.text(), /Transport for Bonded.*Allows longer queues/)
+  vm.actions['linkbond-transport']('auto')
+  vm.tabs['Router VPN clients'].on.click()
+  vm.nextConfig = { ...vm.config, transport: { ...transport, redundant: 'latency' } }
+  await vm.refresh()
+  vm.text()
+  vm.tabs.General.on.click()
+  vm.actions['linkbond-mode']('balanced')
+  assert.match(vm.text(), /Transport for Balanced.*Keeps queues short/)
+  vm.reply = { ok: true, transport: { balanced: 'latency', bonded: 'auto' } }
+  await vm.actions.Apply()
+  assert.deepEqual(vm.calls[0].params, { enabled: false, client: '', mode: 'balanced', profile: 'vps', transport: vm.reply.transport })
+  assert.deepEqual(vm.config.transport, { balanced: 'latency', bonded: 'auto', redundant: 'latency' })
+  assert.match(vm.text(), /Settings saved/)
+  vm.actions['linkbond-transport']('tcp')
+  vm.text()
+  vm.actions.Cancel()
+  assert.match(vm.text(), /Keeps queues short/)
+  vm.actions['linkbond-transport']('speed')
+  vm.text()
+  vm.actions['linkbond-transport']('latency')
+  assert.equal(vm.draft, null)
+})
+
+test('an older router RPC cannot silently discard transport edits', async t => {
+  const vm = dashboard(t, { ...off, transport })
+  vm.text()
+  vm.actions['linkbond-transport']('speed')
+  for (const reply of [{ ok: true }, { ok: true, transport: { redundant: 'tcp' } }]) {
+    vm.reply = reply
+    vm.text()
+    await vm.actions.Apply()
+    assert.match(vm.text(), /Transport settings were not saved.*Update LinkBond/)
+    assert.equal(vm.draft.transportChanges.redundant, 'speed')
+    assert.equal(vm.config.transport.redundant, 'tcp')
+  }
+  vm.nextConfig = { ...off }
+  await vm.refresh()
+  vm.text()
+  assert.equal(vm.fields['linkbond-transport'], undefined)
+  await vm.actions.Apply()
+  assert.equal(vm.calls.length, 2)
+  vm.actions.Cancel()
+  vm.actions['linkbond-mode']('bonded')
+  vm.text()
+  await vm.actions.Apply()
+  assert.deepEqual(vm.calls[2].params, { enabled: false, client: '', mode: 'bonded', profile: 'vps' })
 })
 
 test('link edits survive polling, merge with saved links and reset to Primary', async t => {
@@ -536,6 +670,14 @@ test('Stop lets only the current measurement finish while polling continues', as
   assert.equal(vm.buttons['Start test'].props.disabled, true)
 })
 
+test('a provider rate limit stops the comparison and keeps completed measurements', async t => {
+  const vm = comparison(t)
+  vm.reply = [measured, { ok: false, stop: true, keepResults: true, message: 'Try again later.' }]
+  await vm.actions['Start test']()
+  assert.equal(vm.calls.length, 2)
+  assert.match(vm.text(), /Try again later.*WAN 12.0 Mbps/)
+})
+
 test('speed comparison shows measurement errors and stops on a rejected session or RPC failure', async t => {
   const vm = comparison(t)
   vm.reply = [{ ok: false, message: 'Timed out.' }, measured, { ok: true, bytesPerSecond: 0 }, { ok: true, bytesPerSecond: 12500 }]
@@ -622,6 +764,25 @@ test('Auto SOCKS status and speed comparisons follow the actual path, including 
   vm.nextConfig = { ...vm.config, status: { ...vm.config.status, paths: [{ ...proxy, autoSocks: false, udp: true }] } }
   await vm.refresh()
   assert.match(vm.text(), /Transport UDP/)
+})
+
+test('live transport distinguishes saved mode, negotiated policy and TCP fallback from a draft', t => {
+  const paths = [{ ...wan, transportPolicy: 'auto', udp: true, mptcp: true }, { ...second, transportPolicy: 'speed' }]
+  const status = { ...off.status, ...totals, paths, state: 'redundant', mode: 'redundant', since: 1, updated: 2,
+    duplicates: 0, remoteDuplicates: 0 }
+  const vm = dashboard(t, { ...off, enabled: true, mode: 'balanced', transport: { ...transport, balanced: 'speed' }, status })
+  assert.match(vm.text(), /Active mode Redundant Transport for Balanced UDP for speed.*Transport UDP Effective policy Auto.*Transport TCP fallback Effective policy UDP for speed/)
+  vm.actions['linkbond-transport']('tcp')
+  assert.match(vm.text(), /Transport TCP fallback.*Transport for Balanced.*Uses TCP for both.*reconnects affected links/)
+  paths[0] = { ...wan, transportPolicy: 'tcp', autoSocks: true }
+  paths[1] = { ...second, transportPolicy: 'tcp', mptcp: true }
+  assert.match(vm.text(), /Auto SOCKS · TCP fallback Effective policy TCP only.*MPTCP \(TCP fallback\)/)
+  vm.actions.Cancel()
+  vm.config.mode = 'redundant'
+  assert.match(vm.text(), /Auto SOCKS · TCP Effective policy TCP only.*Transport MPTCP Effective policy TCP only/)
+  paths[1].mptcp = false
+  assert.match(vm.text(), /Transport TCP Effective policy TCP only/)
+  assert.doesNotMatch(vm.text(), /TCP fallback/)
 })
 
 test('single link status distinguishes standby, Never and path errors', t => {
